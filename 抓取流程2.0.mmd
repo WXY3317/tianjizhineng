@@ -1,8 +1,19 @@
 flowchart TD
-    START([等待新的非 retained MQTT]) --> LABEL{标签为无遮挡正面或无遮挡背面?}
+    %% start 请求 S6 到站后手动 grasp，完成抓取准备后才请求第一张照片；首件回 body_photo 后请求第二张。
+    %% workpieceRange.yaml 当前 X 0.46～0.98 m、Y -0.25～0.25 m（含边界）。
+    %% X 分界由 body_x_backward_threshold_m/body_x_forward_threshold_m 配置；首次转腰及第二次小角度外边界由 body_j6_y_min_m/body_j6_y_max_m 配置。
+    %% J6 小角度 body_j6_small_turn_rad 默认 0.5 rad；第二件超范围直接跳过。
+    GRASP_START([/scene/start: start]) --> GRASP_S6[HTTP S6 → 等 arrived]
+    GRASP_S6 --> GRASP_MANUAL([等待手动 /scene/start: grasp])
+    GRASP_MANUAL --> GRASP_READY[双夹爪 0 mm；双臂同步 pre<br/>躯干到 body_photo 并确认完成]
+    GRASP_READY --> GRASP_TRIGGER[MQTT waitingforphoto 发布 grasp]
+    GRASP_TRIGGER --> START([等待新的非 retained MQTT<br/>vs/workpiece/6d_pose])
+    START --> LABEL{标签为无遮挡正面或无遮挡背面?}
     LABEL -- 否 --> START
-    LABEL -- 是 --> ARM[按第一条 position1.Y 选臂<br/>Y≥0 左臂；Y<0 右臂]
-    ARM --> FIRST_BODY[第一次抓取准备<br/>-10 cm≤Y≤10 cm：J6 左 -0.5／右 +0.5 rad<br/>position1.X≤60 cm：躯干 X 后移 25 cm<br/>position1.X≥75 cm：躯干 X 前移 25 cm]
+    LABEL -- 是 --> RANGE{position1.X/Y 在 workpieceRange.yaml 范围内?}
+    RANGE -- 否 --> START
+    RANGE -- 是 --> ARM[按第一条 position1.Y 选臂<br/>Y≥0 左臂；Y<0 右臂<br/>position2 沿用同一臂]
+    ARM --> FIRST_BODY[第一次抓取准备<br/>-10 cm≤Y≤10 cm：仅改躯干 J6，左 -0.5／右 +0.5 rad<br/>position1.X≤53 cm：躯干 X 后移，默认 20 cm<br/>70 cm≤X<前移分界（任意 Y）：X 前移，默认 10 cm<br/>X≥前移分界：X 前移，默认 25 cm；scene launch 分界默认 84 cm<br/>有效 position2.z≤50 cm 且参数大于 0：躯干 Z 下降<br/>Z 下降默认关闭；顺序 J6 → X → Z]
     FIRST_BODY --> P1[抓取臂到 position1<br/>未运动前 IK 失败可尝试工具 Z 姿态]
     P1 --> P2{position2 有效且非全零?}
     P2 -- 否 --> STOP([未完成自动抓取：state=running<br/>不附着或回退])
@@ -10,49 +21,92 @@ flowchart TD
     DOWN --> RESULT{下降结果}
     RESULT -- 规划被拒绝且尚未运动 --> RETRY{还有工具 Z 候选?<br/>最多追加 4 次}
     RETRY -- 是 --> P1
-    RETRY -- 否 --> ERROR([/scene/status：state=failed<br/>event=rejected，停止])
+    RETRY -- 否 --> ERROR([/scene/status：state=failed<br/>reason=失败原因，停止])
     RESULT -- 运动中失败 --> ERROR
-    RESULT -- 完成 --> GRIP[依次使能左右夹爪<br/>抓取侧张开至 27 mm 或电流保持]
+    RESULT -- 完成 --> GRIP[抓取侧直接张开至 27 mm 或电流保持<br/>需已由启动流程使能]
     GRIP --> ATTACH[自动附着工件<br/>抓取臂退回 position1]
     ATTACH --> FIRST_KIND{第一条标签}
 
-    FIRST_KIND -- 无遮挡正面 --> FRONT_RETURN[抓取臂 J1 到左 +1.5／右 -1.5 rad<br/>躯干 J4 按最新反馈 +0.15 rad<br/>双臂同步到 pre；必须恢复 body_photo]
-    FIRST_KIND -- 无遮挡背面 --> BACK_RETURN[抓取臂 J1 到左 +1.5／右 -1.5 rad<br/>躯干 J4 按最新反馈 +0.15 rad<br/>抓取臂单独到 pre；必须恢复 body_photo]
-    FRONT_RETURN --> FRONT_WAIT([等待第二条合法 MQTT])
-    BACK_RETURN --> BACK_WAIT([等待第二条合法 MQTT])
+    FIRST_KIND -- 无遮挡正面 --> FRONT_RETURN[躯干 J4 按最新反馈 +0.25 rad<br/>双臂同步到 pre；必须恢复 body_photo]
+    FIRST_KIND -- 无遮挡背面 --> BACK_RETURN[躯干 J4 按最新反馈 +0.25 rad<br/>抓取臂单独到 pre；必须恢复 body_photo]
+    FRONT_RETURN --> FRONT_TRIGGER[确认到达 body_photo<br/>MQTT waitingforphoto 再发布 grasp]
+    BACK_RETURN --> BACK_TRIGGER[确认到达 body_photo<br/>MQTT waitingforphoto 再发布 grasp]
+    FRONT_TRIGGER --> FRONT_WAIT([等待第二条合法 MQTT<br/>position1.X/Y 越界则继续等待])
+    BACK_TRIGGER --> BACK_WAIT([等待第二条合法 MQTT<br/>position1.X/Y 越界则继续等待])
     FRONT_WAIT --> FRONT_ARM[第二次固定用另一只手臂<br/>无论第二条标签正面或背面，均不交接]
     BACK_WAIT --> BODY_HOME[暂存第二条 MQTT<br/>躯干六轴到 body_home]
     BODY_HOME --> TRANSFER{第一次抓取臂}
     TRANSFER -- 左臂 --> RIGHT_RECEIVE[左臂到 left_post_grasp_joints<br/>右臂到 right_handover_joints，沿 +Y 靠近 6.5 cm<br/>右夹爪张开并持有第一件；左夹爪闭合]
     TRANSFER -- 右臂 --> LEFT_RECEIVE[右臂到 right_post_grasp_joints<br/>左臂到 left_handover_joints，沿 -Y 靠近 6.3 cm<br/>左夹爪张开并持有第一件；右夹爪闭合]
-    RIGHT_RECEIVE --> TRANSFER_RETURN[接收臂退回交接预备位<br/>双臂同步回 pre，躯干到 body_photo]
-    LEFT_RECEIVE --> TRANSFER_RETURN
+    RIGHT_RECEIVE --> TRANSFER_CHECK[接收臂退回交接预备位<br/>根据第二条 position1.Y 判断范围]
+    LEFT_RECEIVE --> TRANSFER_CHECK
+    TRANSFER_CHECK -- 范围内 --> TRANSFER_RETURN[双臂同步回 pre，躯干到 body_photo]
     TRANSFER_RETURN --> BACK_ARM[重放第二条 MQTT<br/>第二次仍用第一次的抓取臂，不再交接]
+    TRANSFER_CHECK -- 超范围 --> SKIP_PRE[双臂同步回 pre<br/>跳过 body_photo]
+    SKIP_PRE --> SKIP
 
+    SKIP([跳过第二件抓取，进入收尾]) --> FINISH_SKIP
     FRONT_ARM --> SECOND_SIDE{第二次抓取臂}
     BACK_ARM --> SECOND_SIDE
     SECOND_SIDE -- 右臂 --> RIGHT_Y{第二条 position1.Y}
-    RIGHT_Y -- Y≥5 cm --> RIGHT_BIG[右臂到预备关节角<br/>关节角 -1.5, 0.8, 2.0, -1.0, 0, 0, 0<br/>J6 绝对目标 +1.57 rad]
-    RIGHT_Y -- -10 cm≤Y<5 cm --> RIGHT_SMALL[J6 绝对目标 +0.5 rad]
+    RIGHT_Y -- Y≥5 cm --> SKIP
+    RIGHT_Y -- -10 cm≤Y<5 cm --> RIGHT_SMALL[J6 绝对目标 +小角度参数]
     RIGHT_Y -- Y<-10 cm --> SECOND_X
-    RIGHT_BIG --> SECOND_X
     RIGHT_SMALL --> SECOND_X
     SECOND_SIDE -- 左臂 --> LEFT_Y{第二条 position1.Y}
-    LEFT_Y -- Y<-5 cm --> LEFT_BIG[左臂到预备关节角<br/>关节角 1.5, 0.8, -2.0, -1.0, 0, 0, 0<br/>J6 绝对目标 -1.57 rad]
-    LEFT_Y -- -5 cm≤Y≤10 cm --> LEFT_SMALL[J6 绝对目标 -0.5 rad]
+    LEFT_Y -- Y<-5 cm --> SKIP
+    LEFT_Y -- -5 cm≤Y≤10 cm --> LEFT_SMALL[J6 绝对目标 -小角度参数]
     LEFT_Y -- Y>10 cm --> SECOND_X
-    LEFT_BIG --> SECOND_X
     LEFT_SMALL --> SECOND_X
 
-    SECOND_X[按第二条 position1.X 决定躯干 X 是否前后平移 25 cm] --> SECOND_GRASP[第二次抓取：position1 → position2<br/>使能夹爪、张开、自动附着并退回 position1]
-    SECOND_GRASP --> SECOND_RETURN[抓取臂 J1 到左 +1.5／右 -1.5 rad<br/>躯干 J4 按最新反馈 +0.15 rad<br/>双臂同步到 pre<br/>本次动过 J6 或平移过 X 时恢复 body_photo]
-    SECOND_RETURN --> FINISH[躯干六轴回零<br/>双臂同步到 home<br/>左右夹爪依次闭合到 0 mm]
-    FINISH --> DONE([/scene/status：state=success<br/>event=post_grasp_completed])
+    SECOND_X[按第二条 position1.X/Y 决定躯干 X 平移：后移 20 cm、中间区间任意 Y 前移 10 cm、超过前移分界前移 25 cm<br/>有效 position2.z≤50 cm 且参数大于 0 时才下降 Z；默认关闭] --> SECOND_GRASP[第二次抓取：position1 → position2<br/>抓取侧张开、自动附着并退回 position1]
+    SECOND_GRASP --> SECOND_RETURN[躯干 J4 按最新反馈 +0.25 rad<br/>双臂同步到 pre<br/>本次动过 J6、X 或 Z 时恢复 body_photo]
+    SECOND_RETURN --> FINISH[躯干六轴回零<br/>双臂同步到 home<br/>夹爪保持当前开度]
+    FINISH --> DONE([/scene/status：state=scrap_success<br/>completed_grasps=2；工件记录保留])
+    FINISH_SKIP[躯干六轴回零<br/>双臂同步到 home<br/>夹爪保持当前开度] --> SKIPPED_DONE([/scene/status：state=scrap_success<br/>completed_grasps=1；工件记录保留])
     FIRST_BODY -. 拒绝、故障或超时 .-> ERROR
+    GRASP_TRIGGER -. MQTT 发布失败 .-> ERROR
+    FRONT_TRIGGER -. MQTT 发布失败 .-> ERROR
+    BACK_TRIGGER -. MQTT 发布失败 .-> ERROR
     GRIP -. 反馈无效或超时 .-> ERROR
     SECOND_GRASP -. 拒绝、故障或超时 .-> ERROR
 
     classDef success fill:#e8f5e9,stroke:#388e3c,color:#111;
     classDef stopped fill:#ffebee,stroke:#c62828,color:#111;
-    class DONE success;
+    class DONE,SKIPPED_DONE success;
     class ERROR,STOP stopped;
+
+    PLACE_START([/scene/start: place]) --> PLACE_SELECT{有正面工件?}
+    PLACE_SELECT -- 有，左右都正面先左 --> PLACE_ORDER{本轮首件?}
+    PLACE_ORDER -- 是 --> PLACE_CAR[按坑位与持有臂映射站点 S1～S5<br/>HTTP ready、goto]
+    PLACE_SELECT -- 无，只有背面 --> PLACE_HANDOVER[躯干 body_home<br/>背面件交给空手并改记正面<br/>双臂回 pre]
+    PLACE_HANDOVER --> PLACE_HAND_CAR[HTTP 请求下一站或复查同站点]
+    PLACE_HAND_CAR --> PLACE_HAND_ACK[HTTP status 等待 arrived]
+    PLACE_HAND_ACK --> PLACE_PHOTO
+    PLACE_SELECT -- 无工件 --> PLACE_FINAL[躯干 body_home；双臂同步 home]
+    PLACE_FINAL --> PLACE_DONE([/scene/status: place_success])
+    PLACE_CAR --> PLACE_FIRST_ACK[HTTP status 等待 arrived]
+    PLACE_FIRST_ACK --> PLACE_PHOTO[躯干到 body_place_photo]
+    PLACE_ORDER -- 否 --> PLACE_NEXT_PHOTO[躯干到 body_place_photo]
+    PLACE_NEXT_PHOTO --> PLACE_NEXT_CAR[HTTP 请求下一站或复查同站点]
+    PLACE_NEXT_CAR --> PLACE_NEXT_ACK[HTTP status 等待 arrived]
+    PLACE_NEXT_ACK --> PLACE_TRIGGER
+    PLACE_PHOTO --> PLACE_TRIGGER[MQTT waitingforphoto 发布 place]
+    PLACE_TRIGGER --> PLACE_WAIT([等待新 MQTT position1 + orientation<br/>非 retained；body_base])
+    PLACE_WAIT --> PLACE_ROW{当前坑位 1～4 还是 5～8?}
+    PLACE_ROW -- 1～4 --> PLACE_ROW1[躯干按放置臂到 row1_body_place_left/right]
+    PLACE_ROW -- 5～8 --> PLACE_ROW2[躯干按放置臂到 row2_body_place_left/right]
+    PLACE_ROW1 --> PLACE_ARM[持有臂到专用放置关节预设]
+    PLACE_ROW2 --> PLACE_ARM
+    PLACE_ARM --> PLACE_ORIENT[按附着变换计算法兰完整姿态<br/>PTP 调姿，终点保持工件原点位置]
+    PLACE_ORIENT --> PLACE_MOVE[保持法兰姿态，直线到目标上方 5 cm<br/>等待 interval 后直线下降]
+    PLACE_MOVE --> PLACE_RELEASE[夹爪闭合到 0 mm并等待反馈]
+    PLACE_RELEASE --> PLACE_RETURN[直线退回预放置点<br/>该臂到 pre；坑位号加 1]
+    PLACE_RETURN --> PLACE_SELECT
+    PLACE_MOVE -. 控制拒绝或超时 .-> ERROR
+    PLACE_HANDOVER -. 故障或超时 .-> ERROR
+    class PLACE_DONE success;
+
+%% 背面件交接：先以 q_front = q_back * q_local_x_180 修正工件姿态，再保存接收臂附着变换；位置不变，无额外翻转运动。
+
+%% 抓取收尾即通过 HTTP 请求站点；只有 arrived 后 scene 才继续机械臂动作。goto 超时使用同 requestId 重发。

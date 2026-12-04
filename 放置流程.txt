@@ -1,0 +1,57 @@
+# 放置流程（以当前 scene 代码为准）
+
+## 入口和坑位
+
+1. scene 空闲、`dry_run=false`、控制节点空闲，且至少一只手臂有已跟踪的工件时，发送：
+   `ros2 topic pub --once /scene/start std_msgs/msg/String '{data: place}'`
+   只看到实物工件、但 `/scene/status.workpieces` 和附着记录未建立时，scene 会拒绝启动。
+2. 坑位按 1→8 顺序使用。放完一件并回到该臂 `pre` 后，坑位号加 1；同一 scene 进程内继续计数，重启 scene 从 1 号开始。优先放正面件；左右都是正面时先左臂。
+3. scene 通过小车 HTTP 下发站点（对应关系如下）：
+
+   坑位       1/5  2/6  3/7  4/8
+   右臂站点     S1   S2   S3   S4
+   左臂站点     S2   S3   S4   S5
+
+   首件和后续工件都必须通过 HTTP 查询确认 arrived，才继续后续动作。
+
+## 每件工件的动作
+
+1. 躯干到 `body_place_photo` 后，向 MQTT `waitingforphoto` 发布非 retained 文本 `place`，然后等待新到达、非 retained 的 MQTT `vs/workpiece/place_pose`。每件工件都会重新发送拍照请求。消息格式与抓取视觉目标相同，使用 `position1` 和 `orientation` 表示 `body_base` 下工件最终位姿，位置单位米、姿态为 xyzw 单位四元数。例如：
+   `{"position1":{"x":0.5,"y":0.2,"z":0.6},"orientation":{"x":0,"y":1,"z":0,"w":0}}`
+2. 按当前坑位和放置臂选择躯干点到点位姿：1～4 号坑使用 `row1_body_place_left/right`；5～8 号坑使用 `row2_body_place_left/right`。左右后缀由持有工件的手臂决定，不按 MQTT 的 Y 值选行。
+3. 左臂放置时到 `workpiece_place_left` 关节预设，右臂放置时到 `workpiece_place_right`。结合工件相对法兰的固定姿态，将 MQTT orientation 换算为法兰完整姿态，经 `/gento_control/{side}/target_pose_ptp` 调姿；调姿终点保持工件原点位置不变，由逆解决定各轴，不限制只动 J5 或保持 J6/J7 为零。控制拒绝或超限时停止。
+4. 保持最新法兰姿态，经 `/gento_control/{left,right}/target_pose` 直线到工件目标上方 5 cm；等待 `interval`（默认 1 秒），再直线下降到目标。工件位置按记录的法兰到工件偏移换算为法兰目标；交接后的工件使用交接时保存的偏移。
+5. 该臂夹爪闭合到 0 mm，等待到位后清除其工件状态。手臂直线退回预放置点，然后到该臂 `pre`。
+
+## 下一件与收尾
+
+- 若另一臂还有正面件，先到 body_place_photo，再通过 HTTP 请求下一站并等待 arrived，然后发送 MQTT place 请求并继续。
+- 若只剩背面件，躯干先到 `body_home`，按既有交接动作把背面件交给空手、记为正面；接收臂退回交接预备位后，双臂同步到 `pre`，通过 HTTP 请求下一站并等待 arrived，再到 body_place_photo、发送 MQTT place 请求并继续。
+- 无剩余工件时，躯干到 `body_home`、双臂同步到 `home`，`/scene/status` 发布 `state=place_success`。控制拒绝、缺少新鲜反馈、夹爪故障或超时会停止并发布 `state=failed` 与 `reason`。状态表示程序步骤，不证明实物已经放稳。
+
+配置位置见 `ros2_ws/src/scene/config/arm_positions.json`；实际动作顺序以 `ros2_ws/src/scene/scene/node.py` 为准。修改配置后需重启 scene。此流程尚未实机验证，未部署到 tianji。
+
+背面工件交接时，在计算接收臂法兰到工件的固定变换前，将原持有臂推算的工件姿态绕工件自身局部 X 轴旋转 180°：`q_front = q_back × (1, 0, 0, 0)`（xyzw）。这是正面坐标系的姿态修正，不额外发送机械臂翻转动作。接收臂局部 X/Y 偏移及姿态由两臂反馈计算；局部 Z 深度采用 `tool_tip_offset_z_m`（默认 0.20 m），避免交接间隙造成约 5 cm 的放置高度偏差。原始推算偏移仍写入诊断日志。抓取交接与放置交接共用此规则。
+
+
+
+通信中断重连与当前任务重发：
+- 控制节点在本次进程内保存已接受的当前运动目标（不跨进程/重启恢复）。断连后 scene 保留当前步骤并进入 reconnect_waiting，/scene/status 为 failed；不清空工件附着记录和未完成流程。完成的夹爪动作不重放。
+- 在中断任务已终止后执行：`ros2 topic pub --once /gento_control/reconnect std_msgs/msg/Empty '{}'`。该命令会重新建立 SDK 连接、复位并恢复 POSITION 控制，成功后自动重新下发中断的运动目标，因此可能立即产生运动。
+- 重连后读取最新反馈、创建新会话与任务编号，从当前位置重新规划到保存的绝对目标；不继续发送旧轨迹剩余采样点。相对旋转保存为绝对终点，避免重复转角。scene 按 retry_of 匹配当前步骤，重发完成后继续后续流程。
+- 仅断连任务可自动重发，普通 stop、逆解/限位等故障不走该重发路径。重连失败或重连期间收到 stop 时不重发，保留任务供再次重连；有断连待恢复任务时拒绝新运动目标覆盖它。无待恢复任务时仅重连。此入口只恢复控制运动任务，非夹爪动作的重复发送入口。
+
+
+
+
+小车 HTTP 联动（以《小车与机械臂HTTP接口协议_v1.0.pdf》为准）：
+- 默认服务 `http://6.6.7.6:8092`，参数 `car_http_base_url`、`car_http_timeout_s`（默认 20 秒）。不再发布 `/scene/carPosition`，不再使用 `/parking_completed` 或 ROS 停车位的 1 Hz 重发。
+- 抓取成功收尾（含第二件跳过）后，立即按下一坑位和持有臂选择 S1～S5 站点，无需先发 place。先 GET /ready，确认 ready=true 且 stations 支持目标站点，再 POST /goto，JSON 为 `{requestId, station, armSafe:true}`。按用户确认，当前步骤完成、停止后的姿态直接作为 armSafe，不额外回行车预设。
+- accepted 后每 0.5 秒 GET /status?requestId=...；小车行驶/对位/暂停及通信异常期间，scene 阻止后续机械臂动作。只有匹配当前 requestId 和 station 的 arrived 才能继续。抓取后行车期间收到 /scene/start place 时记住该请求，等 arrived 后才启动放置动作；未发 place 时，到站后保持空闲等命令。
+- 第一件先确认 HTTP arrived，再到 body_place_photo、发送 MQTT waitingforphoto=place。放完一件回 pre 后：另一件正面先到 body_place_photo，再请求下一站并等 arrived，然后发 MQTT place；另一件背面先 body_home 交接、接收臂退回、双臂 pre，再请求下一站并等 arrived，然后到 body_place_photo、发 MQTT place。
+- 坑位 1/5、2/6、3/7、4/8：右臂站点 S1、S2、S3、S4；左臂 S2、S3、S4、S5。新站点用新 requestId；同站点保留原请求并重新查询 /status，不重复发 /goto。例如双手正面放 1/2 号坑都在 S2，小车不换站。
+- /goto 超时或 busy：保留原 requestId 和站点，1 秒后重试，避免重复调度。/status 断线时继续等待查询，绝不当作已到站。unknown 时先重新查 /ready，通过后换新 requestId 请求目标站点。failed/canceled/rejected 或响应不匹配时暂停并报告 failed，保留当前放置队列。
+- 处理小车异常后，可手动调用 `/scene/car_retry`（std_srvs/srv/Trigger）重新查询/请求：拒绝的 goto 保留编号，已终止的 failed/canceled 在 ready 后换编号。恢复到站后继续原步骤。程序退出不会自动调用 /cancel，小车按协议可继续到站；/cancel 不属于急停。
+```bash
+ros2 service call /scene/car_retry std_srvs/srv/Trigger '{}'
+```

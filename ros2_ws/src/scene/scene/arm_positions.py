@@ -52,7 +52,10 @@ def load_arm_positions(path):
                 raise ValueError(f'Arm position {key} orientation must be a unit quaternion')
             positions[name, pose_kind] = (tuple(pose['position']), tuple(q))
         else:
-            for side in ('left', 'right'):
+            sides = [side for side in ('left', 'right') if side in item]
+            if not sides:
+                raise ValueError(f'Arm position {key} needs left and/or right joints')
+            for side in sides:
                 values = item.get(side)
                 if (not isinstance(values, list) or len(values) != 7 or
                         any(isinstance(v, bool) or not isinstance(v, (int, float)) or

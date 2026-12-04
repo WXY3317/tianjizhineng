@@ -231,6 +231,9 @@ class Feedback(Node):
                         sample['line_errors'][str(arm)]['tcp_following_error_m']=math.sqrt(sum(
                             ((current[i][3]-command_matrix[i][3])*line_scale)**2 for i in range(3)))
                     if error>raw['config']['cartesian_path_tolerance'] and not self.trace['terminal']:
+                        self.get_logger().warning(
+                            f'Sending stop: task={self.trace["plan"]["task_id"]}, object={arm}, '
+                            f'path_error_m={error}, tolerance_m={raw["config"]["cartesian_path_tolerance"]}')
                         self.stop_pub.publish(Empty())
                 if len(self.trace['samples'])<20000:self.trace['samples'].append(sample)
                 else:self.trace['dropped_samples']+=1
@@ -247,7 +250,11 @@ class Feedback(Node):
         if self.last_raw and time.monotonic()-self.last_receive>timeout and not self.warned:
             self.warned=True
             self.publish('joint_errors',String(data=json.dumps({'available':False,'reason':'Driver feedback timeout'})))
-            if self.trace and self.trace['executing'] and not self.trace['terminal']:self.stop_pub.publish(Empty())
+            if self.trace and self.trace['executing'] and not self.trace['terminal']:
+                self.get_logger().warning(
+                    f'Sending stop: task={self.trace["plan"]["task_id"]}, '
+                    f'driver feedback timeout, age_s={time.monotonic()-self.last_receive}, limit_s={timeout}')
+                self.stop_pub.publish(Empty())
 
     def flush(self,outcome):
         record=self.trace

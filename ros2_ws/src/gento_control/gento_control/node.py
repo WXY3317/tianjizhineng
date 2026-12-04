@@ -1,4 +1,5 @@
 """Own motion tasks, Cartesian/joint planning, action execution and cancellation."""
+import copy
 import json
 import math
 import threading
@@ -51,6 +52,8 @@ class Control(Node):
         self.session=''
         self.command_max_age=None
         self.task_id=''
+        self.saved_task=None
+        self.connection_lost=False
         self.accept_after=self.get_clock().now().nanoseconds
         self.worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix='motion-planner')
         self.subs=[]
@@ -71,6 +74,7 @@ class Control(Node):
         self.subs.append(self.create_subscription(PoseStamped,f'{prefix}/body/target_pose',lambda m:self.submit('body_pose',3,m),1))
         self.subs.append(self.create_subscription(PoseStamped,f'{prefix}/body/target_pose_ptp',lambda m:self.submit('body_pose_ptp',3,m),1))
         self.subs.append(self.create_subscription(PoseStamped,f'{prefix}/body/preview_pose',lambda m:self.submit('body_pose_preview',3,m),1))
+        self.subs.append(self.create_subscription(Empty,f'{prefix}/reconnect',lambda _:self.reconnect(),1))
         self.subs.append(self.create_subscription(Empty,f'{prefix}/reset_error',lambda _:self.reset(),1))
         for obj,side in ((0,'left'),(1,'right'),(2,'head'),(3,'body')):
             self.subs.append(self.create_subscription(Empty,f'{prefix}/{side}/reset_error',lambda _,o=obj:self.reset(o),1))
@@ -93,6 +97,8 @@ class Control(Node):
                 if (self.busy and not self.recovering and value['state'] in ('fault','stopped')
                         and value.get('session_id')==self.session
                         and value.get('task_id') in (None,self.task_id)):
+                    if 'disconnected' in value.get('reason', '').lower():
+                        self.connection_lost=True
                     self.cancel.set()
         except (KeyError,ValueError,TypeError):pass
 
@@ -114,7 +120,7 @@ class Control(Node):
         if not self.rpc_client.wait_for_service(timeout_sec=2.): raise RuntimeError('Driver unavailable')
         future=self.rpc_client.call_async(DriverQuery.Request(
             session_id=self.session,operation=operation,payload=json.dumps(payload or {})))
-        if operation in ('reset','object_reset'):
+        if operation in ('reset','object_reset','reconnect'):
             try:
                 # A full reset can contain several sequential 3-second SDK waits.
                 response=self.wait(future,timeout=RECOVERY_TIMEOUT,interruptible=False)
@@ -126,7 +132,7 @@ class Control(Node):
                 response=self.wait(future,timeout=None,interruptible=False)
         else:response=self.wait(future,timeout=120. if operation=='body_cartesian' else 20. if operation=='ik_endpoint' else 5.)
         if not response.success: raise ValueError(response.error)
-        if operation in ('snapshot','reset','object_reset'): self.session=response.session_id
+        if operation in ('snapshot','reset','object_reset','reconnect'): self.session=response.session_id
         result=json.loads(response.result or 'null')
         if operation=='snapshot':self.command_max_age=result['config']['command_max_age']
         return result
@@ -143,9 +149,13 @@ class Control(Node):
             self.check_stamp(msg)
             with self.lock:
                 if self.busy: raise ValueError('Busy; commands are not queued')
+                if getattr(self, 'connection_lost', False) and getattr(self, 'saved_task', None):
+                    raise ValueError('Interrupted task retained; reconnect before sending another target')
                 self.busy=True
                 self.cancel.clear()
                 self.task_id=uuid.uuid4().hex
+                self.saved_task=(kind,arm,copy.deepcopy(msg),self.task_id)
+                self.connection_lost=False
             self.worker.submit(self.run_task,kind,arm,msg)
         except Exception as exc: self.status('rejected',reason=str(exc))
 
@@ -173,6 +183,11 @@ class Control(Node):
                 target=rotate_tcp_in_body_frame(
                     snapshot['matrices'][arm],snapshot['arm_bases_in_body'][arm],
                     (msg.vector.x,msg.vector.y,msg.vector.z))
+                absolute=PoseStamped()
+                absolute.header=copy.deepcopy(msg.header)
+                absolute.header.frame_id=snapshot['config']['left_frame' if arm==0 else 'right_frame']
+                absolute.pose=as_pose(target,planner.c.sdk_length_to_m)
+                self.saved_task=('pose',arm,absolute,self.task_id)
                 plans,goals,info=planner.cartesian(arm,target)
                 lines=list(plans)
             elif kind in ('pose','pose_ptp'):
@@ -289,14 +304,24 @@ class Control(Node):
             self.status('running')
             # Continue heartbeat while the task worker waits; the timer is in another callback group.
             result=self.wait(handle.get_result_async(),timeout=planner.c.timeout+10.).result
-            self.status('completed' if result.success else 'fault',reason=result.message,terminal=True)
+            if result.success:
+                self.saved_task=None
+                self.connection_lost=False
+            elif 'disconnected' in result.message.lower():
+                self.connection_lost=True
+            self.status('completed' if result.success else 'fault',reason=result.message,terminal=True,
+                        reconnect_required=self.connection_lost)
         except Exception as exc:
+            if 'disconnected' in str(exc).lower():
+                self.connection_lost=True
+            if submitted or (handle is not None and handle.accepted):
+                self.get_logger().warning(f'Sending stop: task={self.task_id}, execution exception={exc}')
             if handle is not None and handle.accepted:
                 handle.cancel_goal_async()
                 if self.context.ok():self.stop_pub.publish(Empty())
             elif submitted:
                 if self.context.ok():self.stop_pub.publish(Empty())
-            self.status('stopped' if self.cancel.is_set() else ('rejected' if not submitted else 'fault'),reason=str(exc),terminal=True)
+            self.status('stopped' if self.cancel.is_set() else ('rejected' if not submitted else 'fault'),reason=str(exc),terminal=True, reconnect_required=self.connection_lost)
         finally:
             with self.lock:
                 self.accept_after=self.get_clock().now().nanoseconds
@@ -304,7 +329,50 @@ class Control(Node):
 
     def stop(self,_=None):
         self.cancel.set()
+        self.get_logger().warning(f'Sending stop: control stop callback, task={self.task_id}')
         if self.context.ok():self.stop_pub.publish(Empty())
+
+    def reconnect(self):
+        with self.lock:
+            if self.busy:
+                self.status('rejected',reason='Wait for the interrupted task to terminate before reconnecting')
+                return
+            saved=self.saved_task if self.connection_lost else None
+            self.busy=True
+            self.recovering=True
+            self.cancel.clear()
+        def recover_and_retry():
+            retry_started=False
+            try:
+                self.status('recovering',reason='Reconnecting SDK link')
+                self.rpc('reconnect')
+                self.rpc('snapshot',{'include_arm_limits':False})
+                if self.cancel.is_set():
+                    raise ValueError('Reconnect cancelled by stop request')
+                if saved is None:
+                    self.status('ready',reason='Reconnected; no interrupted task to retry')
+                    return
+                kind,arm,message,old_task=saved
+                message=copy.deepcopy(message)
+                with self.lock:
+                    self.accept_after=self.get_clock().now().nanoseconds
+                    self.task_id=uuid.uuid4().hex
+                    message.header.stamp=self.get_clock().now().to_msg()
+                    self.saved_task=(kind,arm,copy.deepcopy(message),self.task_id)
+                    self.connection_lost=False
+                    self.recovering=False
+                self.status('resuming',retry_of=old_task,reason='Replanning saved target from fresh feedback')
+                retry_started=True
+                self.run_task(kind,arm,message)
+            except Exception as exc:
+                self.status('fault',reason=f'Reconnect failed: {exc}',reconnect_required=True)
+            finally:
+                if not retry_started:
+                    with self.lock:
+                        self.accept_after=self.get_clock().now().nanoseconds
+                        self.recovering=False
+                        self.busy=False
+        self.worker.submit(recover_and_retry)
 
     def reset(self,obj=None):
         with self.lock:

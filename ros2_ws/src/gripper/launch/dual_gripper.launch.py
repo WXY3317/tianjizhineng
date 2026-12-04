@@ -15,7 +15,7 @@ def generate_launch_description():
         'auto_enable': 'false',
         'left_use_existing_zero': 'true', 'right_use_existing_zero': 'true',
         'left_current_threshold_a': '1.0', 'right_current_threshold_a': '1.0',
-        'left_speed_mps': '0.008', 'right_speed_mps': '0.008',
+        'left_speed_mps': '0.012', 'right_speed_mps': '0.012',
     }
     parameters = {'dual_gripper': True,
                   'auto_enable': ParameterValue(LaunchConfiguration('auto_enable'), value_type=bool),

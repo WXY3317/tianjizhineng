@@ -11,8 +11,8 @@ Usage: ./run_all_first.sh|./run_all_second.sh [--build] [robot_launch_argument:=
 run_all_first.sh  rehomes both grippers and enables them.
 run_all_second.sh reuses existing gripper zeros and enables them.
 Starts the dual-arm driver, feedback, control, and MQTT scene in the same session.
-Robot launch arguments are forwarded to run_real_robot.sh. Scene defaults to
-scene_dry_run:=false; pass scene_dry_run:=true for a preview without motion.
+Robot launch arguments are forwarded to run_real_robot.sh. Scene parameter
+defaults come from scene.launch.py; pass dry_run:=true for a preview.
 HELP
   exit 0
 fi
@@ -58,7 +58,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-./run_real_robot.sh start_scene:=true scene_dry_run:=false "$@" &
+./run_real_robot.sh start_scene:=true "$@" &
 robot_pid=$!
 
 set +e

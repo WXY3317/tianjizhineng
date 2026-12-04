@@ -3,8 +3,9 @@ import os
 from pathlib import Path
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
 from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.substitutions import FindPackageShare
 from launch_ros.actions import Node
@@ -94,63 +95,27 @@ def generate_launch_description():
         DeclareLaunchArgument('start_feedback', default_value='true', description='Start feedback relay without SDK access'),
         DeclareLaunchArgument('start_mqtt_feedback', default_value='true', description='Mirror BD_J6 arm poses to MQTT'),
         DeclareLaunchArgument('start_scene', default_value='false', description='Run the MQTT vision target scene'),
-        DeclareLaunchArgument('mqtt_host', default_value='127.0.0.1'),
-        DeclareLaunchArgument('mqtt_port', default_value='1883'),
+        DeclareLaunchArgument('feedback_mqtt_host', default_value='127.0.0.1'),
+        DeclareLaunchArgument('feedback_mqtt_port', default_value='1883'),
         DeclareLaunchArgument('mqtt_topic_prefix', default_value='gento/feedback'),
-        DeclareLaunchArgument('vision_mqtt_topic', default_value='/vision_target'),
-        DeclareLaunchArgument('scene_dry_run', default_value='true'),
-        DeclareLaunchArgument('scene_interval', default_value='1.0'),
-        DeclareLaunchArgument('scene_tool_tip_offset_z_m', default_value='0.20'),
-        DeclareLaunchArgument('scene_allow_tool_z_rotation', default_value='true'),
-        DeclareLaunchArgument('scene_arm_positions_file',
-                              default_value=PathJoinSubstitution([FindPackageShare('scene'), 'config', 'arm_positions.json'])),
-        DeclareLaunchArgument('scene_left_post_grasp_joints',
-                              default_value='[2.845654625621635, 0.4907167724907257, '
-                                            '-2.826141844584338, -1.5708835932574963, '
-                                            '-2.0122948143793824, 0.49986229777117597, '
-                                            '-1.035084966187757]'),
-        DeclareLaunchArgument('scene_right_handover_joints',
-                              default_value='[0.2175552912610932, -0.4690223298884362, '
-                                            '-0.19600047499896323, -1.5263951506241609, '
-                                            '-1.1898433109620943, -0.5670400206804377, '
-                                            '-1.070166084152843]'),
-        DeclareLaunchArgument('scene_right_post_grasp_joints',
-                              default_value='[2.84704, 0.46903, -2.82737, -1.54347, -1.98059, 0.51953, -1.08505]'),
-        DeclareLaunchArgument('scene_left_handover_joints',
-                              default_value='[0.21863, -0.49051, -0.19696, -1.55473, -1.15677, -0.54807, -1.01652]'),
-        DeclareLaunchArgument('scene_handover_y_offset_m', default_value='0.065'),
-        DeclareLaunchArgument('scene_left_handover_y_offset_m', default_value='0.063'),
         DeclareLaunchArgument('start_control', default_value='true', description='Start control node when enable_control is true'),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                PathJoinSubstitution([FindPackageShare('scene'), 'launch', 'scene.launch.py'])),
+            condition=IfCondition(LaunchConfiguration('start_scene'))),
         Node(package='gento_driver', executable='bridge',
                                                  name='gento_driver', output='screen', parameters=[params]),
         Node(package='gento_feedback', executable='feedback', name='gento_feedback',
              output='screen', parameters=[{
                  'trajectory_log_dir': ParameterValue(LaunchConfiguration('trajectory_log_dir'), value_type=str),
-                 'tool_tip_offset_z_m': ParameterValue(LaunchConfiguration('scene_tool_tip_offset_z_m'), value_type=float)}],
+                 'tool_tip_offset_z_m': ParameterValue(LaunchConfiguration('tool_tip_offset_z_m', default='0.20'), value_type=float)}],
              condition=IfCondition(LaunchConfiguration('start_feedback'))),
         Node(package='gento_feedback', executable='mqtt_feedback', name='gento_mqtt_feedback',
              output='screen', parameters=[{
-                 'mqtt_host': ParameterValue(LaunchConfiguration('mqtt_host'), value_type=str),
-                 'mqtt_port': ParameterValue(LaunchConfiguration('mqtt_port'), value_type=int),
+                 'mqtt_host': ParameterValue(LaunchConfiguration('feedback_mqtt_host'), value_type=str),
+                 'mqtt_port': ParameterValue(LaunchConfiguration('feedback_mqtt_port'), value_type=int),
                  'mqtt_topic_prefix': ParameterValue(LaunchConfiguration('mqtt_topic_prefix'), value_type=str)}],
              condition=IfCondition(LaunchConfiguration('start_mqtt_feedback'))),
-        Node(package='scene', executable='vision_targets', name='scene_vision_targets',
-             output='screen', parameters=[{
-                 'mqtt_host': ParameterValue(LaunchConfiguration('mqtt_host'), value_type=str),
-                 'mqtt_port': ParameterValue(LaunchConfiguration('mqtt_port'), value_type=int),
-                 'mqtt_topic': ParameterValue(LaunchConfiguration('vision_mqtt_topic'), value_type=str),
-                 'dry_run': ParameterValue(LaunchConfiguration('scene_dry_run'), value_type=bool),
-                 'interval': ParameterValue(LaunchConfiguration('scene_interval'), value_type=float),
-                 'tool_tip_offset_z_m': ParameterValue(LaunchConfiguration('scene_tool_tip_offset_z_m'), value_type=float),
-                 'allow_tool_z_rotation': ParameterValue(LaunchConfiguration('scene_allow_tool_z_rotation'), value_type=bool),
-                 'left_post_grasp_joints': ParameterValue(LaunchConfiguration('scene_left_post_grasp_joints'), value_type=str),
-                 'right_handover_joints': ParameterValue(LaunchConfiguration('scene_right_handover_joints'), value_type=str),
-                 'right_post_grasp_joints': ParameterValue(LaunchConfiguration('scene_right_post_grasp_joints'), value_type=str),
-                 'left_handover_joints': ParameterValue(LaunchConfiguration('scene_left_handover_joints'), value_type=str),
-                 'handover_y_offset_m': ParameterValue(LaunchConfiguration('scene_handover_y_offset_m'), value_type=float),
-                 'left_handover_y_offset_m': ParameterValue(LaunchConfiguration('scene_left_handover_y_offset_m'), value_type=float),
-                 'arm_positions_file': LaunchConfiguration('scene_arm_positions_file')}],
-             condition=IfCondition(LaunchConfiguration('start_scene'))),
         GroupAction(condition=IfCondition(LaunchConfiguration('enable_control')), actions=[
             Node(package='gento_control', executable='control', name='gento_control',
                  output='screen', condition=IfCondition(LaunchConfiguration('start_control')))])])

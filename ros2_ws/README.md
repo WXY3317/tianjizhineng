@@ -46,9 +46,10 @@ ROS 2 Humble 工作空间，提供双臂、躯干、夹爪控制，关节与法�
 两个终端须使用相同的 ROS_DOMAIN_ID 和可互通的 DDS 配置。只有 driver 建立 SDK 连接，control 通过 ROS 接口使用它。
 `run_scene.sh` 只启动视觉目标节点，不启动真机驱动；须确保 control 与 feedback 已运行。
 `run_all_first.sh` 和 `run_all_second.sh` 在一个终端管理夹爪和双臂/场景两个 launch 进程，退出时一同停止。
-可通过 `./run_all_second.sh scene_dry_run:=true` 让场景只预览。
-其默认 MQTT Broker 为本机 `127.0.0.1:1883`，也可传入
-`mqtt_host:=... mqtt_port:=... mqtt_topic:=...`。默认主题为 `/vision_target`。
+可通过 `./run_all_second.sh dry_run:=true` 让场景只预览。
+`run_all_*` 通过 `gento_driver/dual_arm.launch.py` 包含 `scene/scene.launch.py`；场景参数默认值统一以 `scene.launch.py` 为准。修改 launch 源文件后需重新构建并重启相应节点。
+scene 默认 MQTT Broker 为本机 `127.0.0.1:1883`，可通过
+`mqtt_host:=... mqtt_port:=... mqtt_topic:=...` 覆盖；默认主题为 `vs/workpiece/6d_pose`。反馈镜像节点单独使用 `feedback_mqtt_host`、`feedback_mqtt_port`。
 
 | SDK 构建脚本 | 用途 |
 | --- | --- |
@@ -143,7 +144,7 @@ ros2 topic pub --once /gento_control/left/target_joints sensor_msgs/msg/JointSta
 
 ```
 
-双臂位姿目标标准坐标系为固定在躯干第 1 轴中心的 `body_base`；程序使用当前躯干角度转换到 SDK 臂基座后逆解，不依赖设备 TF。`/gento_feedback/left|right/tcp_pose_body_base` 给出统一坐标下的法兰反馈；`/gento_feedback/left|right/tool_tip_pose_body_base` 根据法兰反馈与法兰局部 +Z 偏移持续发布夹具尖端估计位姿，偏移默认 0.20 m，随 `scene_tool_tip_offset_z_m` 一起配置。`/gento_feedback/left|right/tcp_pose_bd_j6` 给出相对当前躯干末端 `BD_J6` 的位姿，仅用于反馈，不作为逆解目标。旧 `left|right/tcp_pose` 仍为各自 SDK 基座坐标。安装变换包含控制器 DH 中 SDK 基座到第 1 轴中心的 158.6 mm 偏移；双臂零位法兰相对 `BD_J6` 的 Y 约为 ±0.8296 m。躯干 `body/tcp_pose` 来自当前六轴反馈角的本地正解，末端为 `BD_J6`，不是外部测量。旧 `/gento_dual_arm/...` 话题已移除。
+双臂位姿目标标准坐标系为固定在躯干第 1 轴中心的 `body_base`；程序使用当前躯干角度转换到 SDK 臂基座后逆解，不依赖设备 TF。`/gento_feedback/left|right/tcp_pose_body_base` 给出统一坐标下的法兰反馈；`/gento_feedback/left|right/tool_tip_pose_body_base` 根据法兰反馈与法兰局部 +Z 偏移持续发布夹具尖端估计位姿，偏移默认 0.20 m，随 `tool_tip_offset_z_m` 一起配置。`/gento_feedback/left|right/tcp_pose_bd_j6` 给出相对当前躯干末端 `BD_J6` 的位姿，仅用于反馈，不作为逆解目标。旧 `left|right/tcp_pose` 仍为各自 SDK 基座坐标。安装变换包含控制器 DH 中 SDK 基座到第 1 轴中心的 158.6 mm 偏移；双臂零位法兰相对 `BD_J6` 的 Y 约为 ±0.8296 m。躯干 `body/tcp_pose` 来自当前六轴反馈角的本地正解，末端为 `BD_J6`，不是外部测量。旧 `/gento_dual_arm/...` 话题已移除。
 
 `BD_J6` 双臂反馈和躯干末端位姿同时通过独立 MQTT 节点发往设备原有配置的 `127.0.0.1:1883`，主题为
 `gento/feedback/left/tcp_pose_bd_j6`、`gento/feedback/right/tcp_pose_bd_j6` 和 `gento/feedback/body_pose_bd_j6`。躯干消息的 `frame_id` 为 `body_base`。
@@ -153,9 +154,9 @@ ros2 topic pub --once /gento_control/left/target_joints sensor_msgs/msg/JointSta
 
 ### MQTT 视觉目标场景
 
-随 `run_all_first.sh` / `run_all_second.sh` 启动时，scene 默认订阅 MQTT `/vision_target`，执行模式为 `scene_dry_run:=false`；单独运行 `run_scene.sh` 的默认主题是 `vs/workpiece/6d_pose`。两种入口的主题均可通过各自的启动参数覆盖。
+无论是随 `run_all_first.sh` / `run_all_second.sh` 启动还是单独运行 `run_scene.sh`，scene 默认均订阅 MQTT `vs/workpiece/6d_pose`；两种入口都使用 `scene.launch.py` 的 `mqtt_topic` 和 `dry_run` 等参数。
 消息必须包含 `label`、`position1` 和 `orientation`；自动抓取还需要有效的 `position2`。位置单位为米，姿态为 `xyzw` 单位四元数，坐标系为 `body_base`；`position1` 和 `position2` 是夹具尖端目标，法兰局部 +Z 到尖端默认相距 0.20 m。只处理 `无遮挡正面` 和 `无遮挡背面`；其他标签和 retained 消息被忽略。第一次按 `position1.Y≥0` 选左臂，`Y<0` 选右臂；第二次选臂由第一次抓取情况决定，见 [抓取流程 2.0](../抓取流程2.0.txt)。
-scene 到 `position2` 后会使能夹爪、张开抓取侧夹爪并自动记录工件附着；不需要人工调用附着服务。通过 `/scene/status` 的 JSON `state` 观察总体状态：两次抓取及收尾完成后为 `success`，未完成时为 `running`，报错时为 `failed`；具体步骤在 `event`，成功事件为 `post_grasp_completed`。手动发送 `/scene/start` 的 `start` 时会同时命令两夹爪到 0 mm，双方到位后双臂到 `pre`、躯干到 `body_photo`；发送 `end` 时依次执行躯干六轴回零、双臂同步到 `home`，最后向两夹爪同时发 0 mm 并等待双方完成。两命令都要求 scene 空闲且没有附着工件。完整消息和状态说明见 [scene 功能包说明](src/scene/README.md)。
+scene 到 `position2` 后直接张开已使能的抓取侧夹爪并自动记录工件附着；不需要人工调用附着服务。通过 `/scene/status` 的 JSON `state` 观察总体状态：两次抓取及收尾完成后为 `success`，第二次因 Y 超范围而跳过且收尾完成后也为 `success`；未完成时为 `running`，报错时为 `failed`。成功时用 `completed_grasps=2` 表示两件完成、`completed_grasps=1` 表示第二件跳过；失败时带 `reason`。具体步骤写入 scene 节点日志。手动发送 `/scene/start` 的 `start` 时仅 HTTP 请求 S6；到站后手动发送 `grasp`，才同时命令两夹爪到 0 mm，双方到位后双臂到 `pre`、躯干到 `body_photo`；发送 `end` 时依次执行躯干六轴回零、双臂同步到 `home`，最后向两夹爪同时发 0 mm 并等待双方完成。两命令都要求 scene 空闲且没有附着工件。完整消息和状态说明见 [scene 功能包说明](src/scene/README.md)。
 
 躯干位姿通过 `/gento_control/body/target_pose` 发送，`frame_id` 设为 `body_base`。该话题执行末端直线运动；`/gento_control/body/target_pose_ptp` 只求终点逆解后发送关节位置命令，末端路径不保证直线；只预览逆解时使用 `/gento_control/body/preview_pose`，结果发布到 `/gento_control/body/ik_result` 并在 control 日志打印。以当前反馈位姿为起点修改目标，必须重新填写时间戳。逆解约束完整位置与朝向，并在有效关节限位内优先接近当前关节角；J2 额外限制为 [-50°, 80°]。关节角执行仍使用 `/gento_control/body/target_joints`。详见 [躯干话题用法](src/gento_driver/BODY_KINEMATICS.md#ros-话题反馈和控制)。
 
@@ -365,7 +366,7 @@ ros2 topic pub --once /right_gripper/command gripper/msg/GripperCommand '{action
 | `publish_rate` | 反馈发布频率 Hz，不改变轨迹的 50 Hz 采样周期 |
 | `sdk_length_to_m` | SDK 长度换算为米，默认 0.001（mm → m），不能用于调速 |
 | `trajectory_log_dir` | 轨迹记录目录，默认 `~/.ros/gento_trajectories`，空字符串关闭记录 |
-| `start_scene`、`vision_mqtt_topic` | 随真机启动 scene（默认关闭）及其 MQTT 主题（默认 `/vision_target`） |
+| `start_scene` | 随真机包含 `scene.launch.py`（默认关闭）；MQTT 主题等场景参数见该 launch 文件 |
 
 双臂位姿任务先做位置直线插值和姿态 SLERP，再以上一点关节解为参考逐点求 IK。完整路径通过限位、连续性、速度和加速度检查后，才上传关节轨迹执行，必要时自动延长时间。终点可达不代表保持指定姿态的整条直线路径可达。
 

@@ -111,7 +111,7 @@ class Bridge(Node):
         self.interrupt_group=ReentrantCallbackGroup()
         self.action=None
         if self.c.enable_control:
-            self.create_subscription(Empty,'/gento_driver/stop',lambda _:self.stop_event.set(),1,
+            self.create_subscription(Empty,'/gento_driver/stop',self.receive_stop,1,
                                      callback_group=self.interrupt_group)
             self.create_subscription(String,'/gento_driver/heartbeat',self.receive_heartbeat,1,
                                      callback_group=self.interrupt_group)
@@ -235,10 +235,11 @@ class Bridge(Node):
                         if len(joints)!=2 or any(len(q)!=7 for q in joints):raise ValueError('Expected two seven-joint vectors')
                         for q in joints:finite(q)
                         result=[self.engine.h.fk(self.engine.robot,a,joints[a]) for a in (0,1)]
-                    elif request.operation in ('reset','object_reset'):
+                    elif request.operation in ('reset','object_reset','reconnect'):
                         if self.stop_event.is_set(): raise ValueError('Stop pending')
                         self.stop_confirmed=False
-                        result=self.engine.reset_errors() if request.operation=='reset' else self.engine.reset_object_error(args['object'])
+                        result=(self.engine.reconnect() if request.operation=='reconnect' else
+                                self.engine.reset_errors() if request.operation=='reset' else self.engine.reset_object_error(args['object']))
                         self.failed=self.engine.faulted
                         self.last_fault=None
                         self.session=uuid.uuid4().hex
@@ -251,7 +252,7 @@ class Bridge(Node):
                 response.result=json.dumps(result)
             except Exception as exc:
                 response.error=str(exc)
-                if request.operation in ('reset','object_reset') and self.engine.faulted:
+                if request.operation in ('reset','object_reset','reconnect') and self.engine.faulted:
                     self.failed=True
                     self.status('fault',reason=str(exc))
             return response
@@ -282,8 +283,24 @@ class Bridge(Node):
             self.reserved=goal.task_id
             return GoalResponse.ACCEPT
 
+    def receive_stop(self, message, info):
+        # Latch first: graph lookup and logging must never delay the stop request.
+        self.stop_event.set()
+        gid = bytes(info.publisher_gid)
+        source = {'kind': 'topic', 'publisher_gid': gid.hex(), 'nodes': []}
+        try:
+            for endpoint in self.get_publishers_info_by_topic('/gento_driver/stop'):
+                if bytes(endpoint.endpoint_gid) == gid:
+                    source['nodes'].append(endpoint.node_namespace.rstrip('/') + '/' + endpoint.node_name)
+        except Exception as exc:
+            source['lookup_error'] = str(exc)
+        self.get_logger().warning('Stop request received: ' + json.dumps(source))
+
     def cancel_goal(self,handle):
         self.stop_event.set()
+        task = getattr(getattr(handle, 'request', None), 'task_id', None)
+        self.get_logger().warning('Stop request received: ' + json.dumps(
+            {'kind': 'action_cancel', 'task_id': task}))
         return CancelResponse.ACCEPT
 
     async def execute(self,handle):

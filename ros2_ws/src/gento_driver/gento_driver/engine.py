@@ -60,6 +60,21 @@ class Engine:
             self.sample_body()
             self.sample_head()
 
+    def reconnect(self):
+        """Re-establish a lost SDK link; called only without an active driver goal."""
+        self.require_control()
+        self.faulted = True
+        self.check_cancel()
+        self.robot.unlink()
+        self.linked = False
+        self.robot.cleanup()
+        # No old trajectory may be resumed: fresh planning uses the new feedback.
+        self.active = False
+        self.cartesian_rate_limits = None
+        self.connect()
+        self.check_cancel()
+        return {'reconnected': True}
+
     def require_control(self):
         if not self.control_enabled:
             raise ValueError('Driver is feedback-only; control is disabled')
@@ -73,7 +88,7 @@ class Engine:
             raise ValueError('Motion active; stop before requesting error reset')
         self.faulted = True
         if not self.linked or self.robot.check_link_state() != 1:
-            raise RuntimeError('Controller not connected; restart node to reconnect')
+            raise RuntimeError('Controller not connected; use /gento_control/reconnect')
         before = self.recovery_call(self.robot.current_state, obj)
         ret, code = self.recovery_call(self.robot.reset_error, obj, 1000)
         after = self.recovery_call(self.robot.current_state, obj)
@@ -102,7 +117,7 @@ class Engine:
         mode_transition_pending = False
         position_attempted = False
         if not self.linked or self.recovery_call(self.robot.check_link_state) != 1:
-            raise RuntimeError('Controller not connected; restart node to reconnect')
+            raise RuntimeError('Controller not connected; use /gento_control/reconnect')
         try:
             reset_failures = []
             for arm in self.controlled_objects():

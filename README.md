@@ -33,7 +33,7 @@ cd /home/nvidia/wxy/tianjizhineng/ros2_ws
 ros2 topic pub --once /scene/start std_msgs/msg/String '{data: start}'
 # 躯干六轴回零、双臂同步到 home，再同时命令两夹爪闭合到 0 mm
 ros2 topic pub --once /scene/start std_msgs/msg/String '{data: end}'
-ros2 topic echo /scene/status  # state: running / success / failed；event: 具体步骤
+ros2 topic echo /scene/status  # state、workpieces；成功时 completed_grasps，失败时 reason
 ```
 
 按 Ctrl+C 会退出该启动脚本管理的两个 launch；部署前先确认它们已退出。
@@ -46,3 +46,5 @@ ros2 topic pub --once /gento_driver/stop std_msgs/msg/Empty '{}'
 ```
 
 详细说明：[工作空间](ros2_ws/README.md) · [夹爪](ros2_ws/src/gripper/README.md) · [场景](ros2_ws/src/scene/README.md) · [ROS 2 话题](ROS2_TOPICS.md)。
+
+抓取入口更新：`/scene/start` 的 start 仅通过 HTTP 请求 S6；到站后手动发送 grasp，才执行双夹爪 0 mm、双臂 pre、躯干 body_photo、MQTT grasp 和原抓取流程。到站不自动抓取，提前 grasp 不缓存。小车 /ready 必须支持 S6。放置站点仍为 S1～S5。
