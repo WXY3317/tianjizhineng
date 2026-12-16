@@ -7,6 +7,21 @@ from .body_cartesian import interpolate as body_interpolate
 OBJECT_NAMES = {0: JOINT_NAMES[:7], 1: JOINT_NAMES[7:], 2: HEAD_JOINT_NAMES, 3: BODY_JOINT_NAMES}
 
 
+class EntryStateChanged(ValueError):
+    """Feedback drift makes the first sample unsafe; no limit is relaxed."""
+    def __init__(self, obj, joint, planned, actual, value, limit, constraint):
+        self.details = {
+            'code': 'entry_state_changed', 'object': obj, 'joint': joint + 1,
+            'planned_start_deg': planned, 'actual_start_deg': actual,
+            'delta_deg': planned - actual, 'sample_period_s': .02,
+            'constraint': constraint, 'value': value, 'limit': limit}
+        unit = 'deg/s^2' if constraint == 'acceleration' else 'deg/s'
+        super().__init__(f'object{obj} {constraint} limit exceeded at sample 0: '
+            f'joint{joint+1}, planned={planned:.6f} deg, actual={actual:.6f} deg, '
+            f'delta={planned-actual:.6f} deg, {constraint}={value:.6f} {unit}, '
+            f'limit={limit:.6f} {unit}; fresh-feedback replan required')
+
+
 def validate_goal(goal, snapshot, hardware, now_ns, check_freshness=True, planning_limits=None):
     if goal.session_id != snapshot['session_id']:
         raise ValueError('Stale driver session; obtain a new snapshot and replan')
@@ -89,10 +104,20 @@ def validate_goal(goal, snapshot, hardware, now_ns, check_freshness=True, planni
         for index in range(len(points)):
             velocity = entry if index == 0 else [(x-y)*50 for x,y in zip(points[index],points[index-1])]
             acceleration = [v*50 for v in velocity] if index == 0 else [(v-u)*50 for v,u in zip(velocity,previous)]
-            if any(abs(v)>cap+1e-7 for v,cap in zip(velocity,caps['speed'])):
-                raise ValueError(f'object{obj} speed limit exceeded at sample {index}')
-            if any(abs(a)>cap+1e-7 for a,cap in zip(acceleration,caps['acceleration'])):
-                raise ValueError(f'object{obj} acceleration limit exceeded at sample {index}')
+            for constraint, values, limits in (('speed', velocity, caps['speed']),
+                                                ('acceleration', acceleration, caps['acceleration'])):
+                for joint, (value, cap) in enumerate(zip(values, limits)):
+                    if abs(value) <= cap+1e-7:
+                        continue
+                    # Only feedback drift at an originally stationary arm start is
+                    # retryable. A nonzero planned entry, body/head, and all later
+                    # samples remain ordinary safety faults.
+                    if (obj in (0,1) and index == 0 and
+                            max(abs(x-y) for x,y in zip(points[0], origin)) <= 1e-8):
+                        raise EntryStateChanged(obj, joint, points[0][joint],
+                                                first_actual[joint], value, cap, constraint)
+                    raise ValueError(f'object{obj} {constraint} limit exceeded at sample {index}: '
+                                     f'joint{joint+1}, value={value:.6f}, limit={cap:.6f}')
             previous = velocity
         if any(abs(v)*50>cap+1e-7 for v,cap in zip(previous,caps['acceleration'])):
             raise ValueError('Terminal deceleration exceeds limits')

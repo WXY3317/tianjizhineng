@@ -1,112 +1,415 @@
+%% 自动循环：发送一次 /scene/start 的 start 后，S6 的匹配 arrived 自动调用原有 grasp 入口（保留 grasp_require_s6_ready 配置及 /ready 检查）；抓取收尾后到放置站自动调用 place，全部工件放置并完成躯干/双臂回位后自动再次 start 返回 S6。无需重复手动 grasp/place/start，也不通过 shell 再发布命令。完整抓取消息 {label: no, position1: no, position2: no, orientation: no} 在有效拍照等待时：仍持件则保留/启用循环，放完剩余工件并回位后返回S6重新grasp拍照确认，合法目标继续原抓取流程；空手收到全no才关闭循环并执行end。普通越界/方位过滤发送的 no 不结束循环。坑位继续累计，沿用8坑容量限制，满位停止并记录auto_cycle_capacity_reached；错误/导航失败沿用停止或人工重试，不自动重试运动。单独手动grasp/place通常不启用循环；持件收到全no时会启用放完返回S6确认流程。空闲时接受end关闭循环。
+%% 中央区域方位过滤：首件/第二件在运动及背面交接前，按实际抓取臂检查原始MQTT局部+Z的XY投影方位角（+X=0°、朝+Y逆时针）。A1取position1.Y，A2/A3取position2.Y；central_grasp_y_min_m < Y < central_grasp_y_max_m（默认−0.05～+0.05m，严格边界）且落在该臂central_grasp_{left,right}_heading_min/max_deg内时忽略（左默认[0,180]°、右[180,360]°，含端点，0=360）。参数统一在A1.yaml；XY投影为零时不触发。命中记录central_heading_ignored，向现有waitingforphoto话题发送非retained纯文本no，保留拍照许可、等待阶段及持件计数，继续等待合法目标，不进入交接或运动；发布失败沿用fault处理。
+%% 当前命名：范围内八点拨动仍为A2；仅Y越界无遮挡正面/背面高倾角分支统一为A3，日志flow=A3、完成事件a3_completed。A3动作、选臂及安全约束保持；A3独立使用A3.yaml；专用参数统一使用a3_*，控制约束profile统一为a3_high_side。
+
 flowchart TD
-    %% start 请求 S6 到站后手动 grasp，完成抓取准备后才请求第一张照片；首件回 body_photo 后请求第二张。
-    %% workpieceRange.yaml 当前 X 0.46～0.98 m、Y -0.25～0.25 m（含边界）。
-    %% X 分界由 body_x_backward_threshold_m/body_x_forward_threshold_m 配置；首次转腰及第二次小角度外边界由 body_j6_y_min_m/body_j6_y_max_m 配置。
-    %% J6 小角度 body_j6_small_turn_rad 默认 0.5 rad；第二件超范围直接跳过。
-    GRASP_START([/scene/start: start]) --> GRASP_S6[HTTP S6 → 等 arrived]
-    GRASP_S6 --> GRASP_MANUAL([等待手动 /scene/start: grasp])
-    GRASP_MANUAL --> GRASP_READY[双夹爪 0 mm；双臂同步 pre<br/>躯干到 body_photo 并确认完成]
-    GRASP_READY --> GRASP_TRIGGER[MQTT waitingforphoto 发布 grasp]
-    GRASP_TRIGGER --> START([等待新的非 retained MQTT<br/>vs/workpiece/6d_pose])
-    START --> LABEL{标签为无遮挡正面或无遮挡背面?}
-    LABEL -- 否 --> START
-    LABEL -- 是 --> RANGE{position1.X/Y 在 workpieceRange.yaml 范围内?}
-    RANGE -- 否 --> START
-    RANGE -- 是 --> ARM[按第一条 position1.Y 选臂<br/>Y≥0 左臂；Y<0 右臂<br/>position2 沿用同一臂]
-    ARM --> FIRST_BODY[第一次抓取准备<br/>-10 cm≤Y≤10 cm：仅改躯干 J6，左 -0.5／右 +0.5 rad<br/>position1.X≤53 cm：躯干 X 后移，默认 20 cm<br/>70 cm≤X<前移分界（任意 Y）：X 前移，默认 10 cm<br/>X≥前移分界：X 前移，默认 25 cm；scene launch 分界默认 84 cm<br/>有效 position2.z≤50 cm 且参数大于 0：躯干 Z 下降<br/>Z 下降默认关闭；顺序 J6 → X → Z]
-    FIRST_BODY --> P1[抓取臂到 position1<br/>未运动前 IK 失败可尝试工具 Z 姿态]
-    P1 --> P2{position2 有效且非全零?}
-    P2 -- 否 --> STOP([未完成自动抓取：state=running<br/>不附着或回退])
-    P2 -- 是 --> DOWN[等待 interval，保持法兰姿态<br/>沿直线下降到 position2]
-    DOWN --> RESULT{下降结果}
-    RESULT -- 规划被拒绝且尚未运动 --> RETRY{还有工具 Z 候选?<br/>最多追加 4 次}
-    RETRY -- 是 --> P1
-    RETRY -- 否 --> ERROR([/scene/status：state=failed<br/>reason=失败原因，停止])
-    RESULT -- 运动中失败 --> ERROR
-    RESULT -- 完成 --> GRIP[抓取侧直接张开至 27 mm 或电流保持<br/>需已由启动流程使能]
-    GRIP --> ATTACH[自动附着工件<br/>抓取臂退回 position1]
-    ATTACH --> FIRST_KIND{第一条标签}
+    FLOW_CONFIG["动作量：config/A1.yaml、A2.yaml、A3.yaml<br/>scene.launch.py按文件加载，不重复覆盖默认值<br/>动作顺序/运动模式保持；预设位姿仍在arm_positions.json"]
+    %% 2026-12-09：依据当前本地 scene/node.py、geometry.py、car_http.py、place.py 整理。
+    %% 本图同时保留抓取、HTTP 小车联动、放置与手动 end 的衔接。
+    %% 动作数值来自config/A1.yaml、A2.yaml、A3.yaml；范围来自workpieceRange.yaml。
+    %% 实线表示流程推进；虚线表示说明、异常出口或独立命令入口。
+    %% 每段运动必须收到对应 task_id 的 completed，才继续下一步。
+    %% 图中“完成”指程序反馈满足条件，不代表实物已可靠夹持或放置。
 
-    FIRST_KIND -- 无遮挡正面 --> FRONT_RETURN[躯干 J4 按最新反馈 +0.25 rad<br/>双臂同步到 pre；必须恢复 body_photo]
-    FIRST_KIND -- 无遮挡背面 --> BACK_RETURN[躯干 J4 按最新反馈 +0.25 rad<br/>抓取臂单独到 pre；必须恢复 body_photo]
-    FRONT_RETURN --> FRONT_TRIGGER[确认到达 body_photo<br/>MQTT waitingforphoto 再发布 grasp]
-    BACK_RETURN --> BACK_TRIGGER[确认到达 body_photo<br/>MQTT waitingforphoto 再发布 grasp]
-    FRONT_TRIGGER --> FRONT_WAIT([等待第二条合法 MQTT<br/>position1.X/Y 越界则继续等待])
-    BACK_TRIGGER --> BACK_WAIT([等待第二条合法 MQTT<br/>position1.X/Y 越界则继续等待])
-    FRONT_WAIT --> FRONT_ARM[第二次固定用另一只手臂<br/>无论第二条标签正面或背面，均不交接]
-    BACK_WAIT --> BODY_HOME[暂存第二条 MQTT<br/>躯干六轴到 body_home]
-    BODY_HOME --> TRANSFER{第一次抓取臂}
-    TRANSFER -- 左臂 --> RIGHT_RECEIVE[左臂到 left_post_grasp_joints<br/>右臂到 right_handover_joints，沿 +Y 靠近 6.5 cm<br/>右夹爪张开并持有第一件；左夹爪闭合]
-    TRANSFER -- 右臂 --> LEFT_RECEIVE[右臂到 right_post_grasp_joints<br/>左臂到 left_handover_joints，沿 -Y 靠近 6.3 cm<br/>左夹爪张开并持有第一件；右夹爪闭合]
-    RIGHT_RECEIVE --> TRANSFER_CHECK[接收臂退回交接预备位<br/>根据第二条 position1.Y 判断范围]
-    LEFT_RECEIVE --> TRANSFER_CHECK
-    TRANSFER_CHECK -- 范围内 --> TRANSFER_RETURN[双臂同步回 pre，躯干到 body_photo]
-    TRANSFER_RETURN --> BACK_ARM[重放第二条 MQTT<br/>第二次仍用第一次的抓取臂，不再交接]
-    TRANSFER_CHECK -- 超范围 --> SKIP_PRE[双臂同步回 pre<br/>跳过 body_photo]
-    SKIP_PRE --> SKIP
+    subgraph ENTRY["① 进站与手动抓取准备"]
+        direction TB
+        START_CMD(["操作员首次start／放置完成自动start"])
+        START_GATE{"scene 空闲且控制未运行？<br/>无排队目标、无附着工件<br/>dry_run=false"}
+        S6_REQUEST["设置抓取进站标志，清除旧拍照许可<br/>HTTP 请求 S6，armSafe=true<br/>进入 car_wait，机械臂不推进动作"]
+        S6_WAIT{"HTTP status 返回 arrived？"}
+        MANUAL_WAIT(["S6 到站：scene 回 idle<br/>自动调用原有 grasp 入口<br/>保留 ready 与空闲检查"])
+        GRASP_CMD["/scene/start 发送 grasp<br/>已在S6可直接发送，不要求先start"]
+        GRASP_GATE{"scene空闲且无工件<br/>grasp_require_s6_ready默认false跳过到站检查<br/>true时异步GET /ready，要求ready且S6<br/>不依赖start历史，不发送goto<br/>两夹爪命令均有订阅者？"}
+        ROUND_RESET["清空上轮抓取计数与交接暂存标志<br/>清除拍照许可；本轮从第一件开始<br/>保留连续放置坑位 place_slot"]
+        START_GRIPPERS["同时向左右夹爪发送 0 mm<br/>等待双方有效、已使能、无故障且实际到位<br/>任一方未完成，不发送双臂 pre"]
+        START_PRE["双臂同步到 arm_positions.json 的 pre<br/>等待双臂任务完成"]
+        START_PHOTO["读取新鲜躯干关节反馈<br/>若 abs(J6)＞0.01 rad，先保持其他轴、J4 加 0.15 rad<br/>等待完成后，经 body/target_pose 直线到 body_photo<br/>abs(J6)≤0.01 rad 时直接直线到 body_photo"]
+        PHOTO_REQUEST["向 MQTT waitingforphoto 发送 grasp<br/>qos=0，retain=false<br/>发送成功后，grasp_photo_ready=true"]
+        START_CMD --> START_GATE
+        START_GATE -- "是" --> S6_REQUEST --> S6_WAIT
+        S6_WAIT -- "moving / canceling" --> S6_WAIT
+        S6_WAIT -- "arrived" --> MANUAL_WAIT --> GRASP_CMD --> GRASP_GATE
+        GRASP_GATE -- "是" --> ROUND_RESET --> START_GRIPPERS --> START_PRE --> START_PHOTO --> PHOTO_REQUEST
+    end
 
-    SKIP([跳过第二件抓取，进入收尾]) --> FINISH_SKIP
-    FRONT_ARM --> SECOND_SIDE{第二次抓取臂}
-    BACK_ARM --> SECOND_SIDE
-    SECOND_SIDE -- 右臂 --> RIGHT_Y{第二条 position1.Y}
-    RIGHT_Y -- Y≥5 cm --> SKIP
-    RIGHT_Y -- -10 cm≤Y<5 cm --> RIGHT_SMALL[J6 绝对目标 +小角度参数]
-    RIGHT_Y -- Y<-10 cm --> SECOND_X
-    RIGHT_SMALL --> SECOND_X
-    SECOND_SIDE -- 左臂 --> LEFT_Y{第二条 position1.Y}
-    LEFT_Y -- Y<-5 cm --> SKIP
-    LEFT_Y -- -5 cm≤Y≤10 cm --> LEFT_SMALL[J6 绝对目标 -小角度参数]
-    LEFT_Y -- Y>10 cm --> SECOND_X
-    LEFT_SMALL --> SECOND_X
+    subgraph INPUT["② 等待视觉、范围检查与 A1/A2/A3 判定"]
+        direction TB
+        VISION_WAIT(["等待新 MQTT：vs/workpiece/6d_pose<br/>第一件：idle；第二件：awaiting_second_target<br/>A2 复拍仍保持原来的第一/第二件阶段"])
+        MESSAGE_GATE{"非 retained 且本轮已发送 grasp 请求？<br/>当前无活动目标、无排队目标？"}
+        LABEL_GATE{"label 是以下之一？<br/>无遮挡正面 / 无遮挡背面<br/>有遮挡正面 / 有遮挡背面"}
+        RANGE_GATE{"position2.X/Y 在 workpieceRange.yaml 内？<br/>当前 X：0.46～0.94 m<br/>当前 Y：-0.25～0.25 m；均含边界"}
+        PAYLOAD_GATE{"字段、有限数值、xyzw 单位四元数有效？<br/>控制节点当前可接收新目标？"}
+        TILT["把 MQTT 四元数作用于工件局部 Z 轴<br/>得到 body_base 中的 z = R(q) × [0,0,1]<br/>α = atan2(√(zx²+zy²), abs(zz))，换算为度<br/>取 0°～90° 较小夹角，朝上/朝下均可视为平放"]
+        FLOW_GATE{"范围内 α≥角度阈值？<br/>竖直标签忽略<br/>grasp_tilt_threshold_deg 默认 25.0°<br/>α=25° 归入 A2"}
+        FLOW_A1["记录 flow=A1、tilt_deg=α<br/>正常正面/背面，范围内且 α 低于阈值"]
+        FLOW_A2{"A2：position2 存在且非全零？<br/>位置及姿态均已通过解析校验"}
+        FLOW_A2_OK["记录flow=A2、tilt_deg=α<br/>position2为162mm圆心，按position2.Y首次选臂<br/>0mm闭合后执行八目标拨动，再pre/0/body_photo复拍<br/>不附着、不计数；无J4增量"]
+        TARGET_STAGE{"本轮等待第一件还是第二件？"}
+        PHOTO_REQUEST --> VISION_WAIT
+        VISION_WAIT --> MESSAGE_GATE
+        MESSAGE_GATE -- "否：丢弃，不排队" --> VISION_WAIT
+        MESSAGE_GATE -- "是" --> LABEL_GATE
+        LABEL_GATE -- "其他标签：忽略" --> VISION_WAIT
+        LABEL_GATE -- "四类合法标签" --> ELBOW_EXCEPTION
+        ELBOW_EXCEPTION{"原始position2仅Y越界且X范围内<br/>α≤outside_grasp_tilt_threshold_deg（默认40°）？<br/>原始+Z投影θ：负Y为178°以上或2°以下（镜像正Y配置），正Y为358°以上或182°以下（含端点，A1.yaml可配）"}
+        ELBOW_EXCEPTION -- "是：无遮挡" --> ELBOW_A1
+        ELBOW_EXCEPTION -- "是：遮挡" --> ELBOW_OCCLUDED
+        ELBOW_A1["A1，按position1.Y同侧选臂<br/>接近/进给/回退：左肘Y≤position2.y−0.03m，右肘Y≥position2.y+0.03m<br/>另检查尖端：左Y≤position2.y，右Y≥position2.y<br/>当前暂定3cm，仅约束第4关节旋转中心<br/>过滤逆解候选，边界取本条原始MQTT position2.y<br/>下发前整段轨迹检查，违反即拒绝"]
+        ELBOW_A1 --> TARGET_STAGE
+        ELBOW_OCCLUDED["启用相同肘部约束，沿用遮挡A1释放复拍"]
+        ELBOW_OCCLUDED --> OCCLUDED_A1
+        ELBOW_EXCEPTION -- "否：无遮挡" --> RANGE_GATE
+        ELBOW_EXCEPTION -- "否：遮挡" --> OCCLUDED_RANGE
+        OCCLUDED_RANGE{"position2.X/Y范围内且目标有效、position2非全零？"}
+        OCCLUDED_RANGE -- "越界：发送no并保持等待" --> VISION_WAIT
+        OCCLUDED_RANGE -- "有效且范围内" --> OCCLUDED_A1
+        OCCLUDED_A1["无论α，使用A1接近和姿态重试<br/>保留第二件Y超限发no等待/首件背面合法目标后交接规则<br/>position1→position2→27mm到位或电流保持<br/>直线回退至position1的X/Y、Z+6cm→夹爪0mm实际到位释放<br/>操作臂pre→body_photo→grasp复拍<br/>不附着、不计数、不执行J4增量，保留等待阶段"]
+        OCCLUDED_A1 --> VISION_WAIT
+        RANGE_GATE -- "越界" --> OUTSIDE_A2_GATE
+        OUTSIDE_A2_GATE{"position2仅Y越界且X范围内<br/>无遮挡正面/背面<br/>α>outside_grasp_tilt_threshold_deg（默认40°）？"}
+        OUTSIDE_A2_GATE -- "否" --> OUTSIDE_VALID
+        OUTSIDE_A2_GATE -- "是" --> OUTSIDE_A2_LIMIT
+        OUTSIDE_A2_LIMIT["高倾角预备位→保持实际姿态直线到目标上方30mm→下降到目标→J7归零<br/>取消本分支八段拨动，成功后pre/0/body_photo复拍<br/>正面：162mm大圆H水平内移10mm得T<br/>背面：80mm小圆筒真实高侧H，T=H<br/>原始position2/姿态直接作端面位姿，无轴向补偿，Z取H.Z<br/>Y限制仍用H.y<br/>左肘Y&lt;H_y−30mm，尖端Y≤H_y+20mm<br/>右肘Y&gt;H_y+30mm，尖端Y≥H_y−20mm<br/>直线与J7全轨迹检查含起点；越界拒绝"]
+        OUTSIDE_A2_LIMIT --> TARGET_STAGE
+        OUTSIDE_VALID{"目标字段及姿态有效？"}
+        OUTSIDE_VALID -- "是" --> OUTSIDE_TILT
+        OUTSIDE_TILT{"较小夹角 α>75°？"}
+        OUTSIDE_TILT -- "是" --> OUTSIDE_FACE
+        OUTSIDE_FACE{"无遮挡正面？"}
+        OUTSIDE_FACE -- "背面：忽略并向waitingforphoto发送no，不请求新照片，继续等待" --> VISION_WAIT
+        OUTSIDE_FACE -- "正面：忽略并发送no，不运动" --> VISION_WAIT
+        OUTSIDE_TILT -- "否：α≤75°" --> OUTSIDE_LOW
+        OUTSIDE_LOW["忽略本条→向waitingforphoto发送no，不请求新照片<br/>保持等待阶段、已有持件和计数，不运动"]
+        OUTSIDE_VALID -- "无效" --> ERROR
+        OUTSIDE_LOW --> VISION_WAIT
+        RANGE_GATE -- "范围内" --> PAYLOAD_GATE
+        PAYLOAD_GATE -- "是" --> TILT --> FLOW_GATE
+        FLOW_GATE -- "否：A1" --> FLOW_A1 --> TARGET_STAGE
+        FLOW_GATE -- "是：A2" --> FLOW_A2
+        FLOW_A2 -- "有效" --> FLOW_A2_OK --> TARGET_STAGE
+    end
 
-    SECOND_X[按第二条 position1.X/Y 决定躯干 X 平移：后移 20 cm、中间区间任意 Y 前移 10 cm、超过前移分界前移 25 cm<br/>有效 position2.z≤50 cm 且参数大于 0 时才下降 Z；默认关闭] --> SECOND_GRASP[第二次抓取：position1 → position2<br/>抓取侧张开、自动附着并退回 position1]
-    SECOND_GRASP --> SECOND_RETURN[躯干 J4 按最新反馈 +0.25 rad<br/>双臂同步到 pre<br/>本次动过 J6、X 或 Z 时恢复 body_photo]
-    SECOND_RETURN --> FINISH[躯干六轴回零<br/>双臂同步到 home<br/>夹爪保持当前开度]
-    FINISH --> DONE([/scene/status：state=scrap_success<br/>completed_grasps=2；工件记录保留])
-    FINISH_SKIP[躯干六轴回零<br/>双臂同步到 home<br/>夹爪保持当前开度] --> SKIPPED_DONE([/scene/status：state=scrap_success<br/>completed_grasps=1；工件记录保留])
-    FIRST_BODY -. 拒绝、故障或超时 .-> ERROR
-    GRASP_TRIGGER -. MQTT 发布失败 .-> ERROR
-    FRONT_TRIGGER -. MQTT 发布失败 .-> ERROR
-    BACK_TRIGGER -. MQTT 发布失败 .-> ERROR
-    GRIP -. 反馈无效或超时 .-> ERROR
-    SECOND_GRASP -. 拒绝、故障或超时 .-> ERROR
+    subgraph ARM_SELECT["③ 本次操作臂与第二件范围判断"]
+        direction TB
+        FIRST_ARM{"第一件选臂 Y≥0？<br/>A1 用 position1.Y，A2/A3 用 position2.Y"}
+        FIRST_LEFT["本次固定用左臂<br/>同一次目标沿用选定手臂"]
+        FIRST_RIGHT["本次固定用右臂<br/>同一次目标沿用选定手臂"]
+        SECOND_HANDOVER{"第一件是背面且尚未交接？"}
+        SECOND_ARM["本次固定使用空出的抓取臂<br/>首件正面：用首次抓取臂的另一臂<br/>首件背面已交接：仍用首次抓取臂<br/>第二条不重新选择手臂<br/>第二件Y范围判断：A1用position1.Y，A2/A3用position2.Y"]
+        SECOND_ALLOWED{"第二件是否在本臂允许的 Y 范围？<br/>右臂：Y＜0.05 m<br/>左臂：Y≥-0.05 m"}
+        SKIP_SECOND["标记 second_grasp_skipped=true<br/>不执行第二件 A1 或 A2<br/>直接进入最终收尾"]
+        TARGET_STAGE -- "第一件" --> FIRST_ARM
+        FIRST_ARM -- "Y≥0" --> FIRST_LEFT
+        FIRST_ARM -- "Y＜0" --> FIRST_RIGHT
+        TARGET_STAGE -- "第二件" --> SECOND_HANDOVER
+        SECOND_HANDOVER -- "否" --> SECOND_ARM --> SECOND_ALLOWED
+        SECOND_ALLOWED -- "超范围" --> SECOND_RANGE_NO["waitingforphoto发送no（非retained）<br/>保留首件/计数/收件门控，继续等待合法MQTT"]
+    end
 
-    classDef success fill:#e8f5e9,stroke:#388e3c,color:#111;
-    classDef stopped fill:#ffebee,stroke:#c62828,color:#111;
-    class DONE,SKIPPED_DONE success;
-    class ERROR,STOP stopped;
+    subgraph HANDOVER["④ 背面首件：收到第二条目标后先交接"]
+        direction TB
+        SAVE_SECOND["暂存第二条 MQTT 原文与判断用 Y<br/>A1 用 position1.Y，A2/A3 用 position2.Y<br/>已在交接前确认原抓取臂Y范围合法<br/>此时不执行第二件运动，也不请求新照片"]
+        HAND_BODY["躯干六轴到 body_home<br/>等待关节任务完成"]
+        HAND_SOURCE{"第一件由哪只手臂持有？"}
+        LEFT_SOURCE["左臂到 left_post_grasp_joints<br/>等待完成"]
+        RIGHT_RECEIVER["右臂到 right_handover_joints<br/>等待完成，再等待 interval，默认 1 s"]
+        RIGHT_APPROACH["右臂保持当前姿态<br/>沿 body_base +Y 直线靠近 0.065 m"]
+        RIGHT_GRIP["右夹爪张开到 27 mm<br/>等待实际到位或电流限制保持"]
+        RIGHT_SOURCE["右臂到 right_post_grasp_joints<br/>等待完成"]
+        LEFT_RECEIVER["左臂到 left_handover_joints<br/>等待完成，再等待 interval，默认 1 s"]
+        LEFT_APPROACH["左臂保持当前姿态<br/>沿 body_base -Y 直线靠近 0.063 m"]
+        LEFT_GRIP["左夹爪张开到 27 mm<br/>等待实际到位或电流限制保持"]
+        CAPTURE["接收夹爪完成后，用双臂新鲜法兰反馈计算附着变换<br/>背面姿态：q_front = q_back × q_local_X_180<br/>只修正工件坐标姿态，无额外翻转运动<br/>保存接收法兰到工件的完整XYZ和相对四元数<br/>局部Z不再覆盖为标称工具长度"]
+        SOURCE_RELEASE["原持有侧夹爪闭合到 0 mm并等实际到位<br/>清除原侧工件与附着记录<br/>接收侧记录为 front"]
+        RECEIVER_RETREAT["接收臂退回自己的 handover_joints<br/>等待完成"]
+        HAND_PRE["双臂同步回 pre<br/>再直线恢复 body_photo，等待完成"]
+        REPLAY_SECOND["把暂存 MQTT 重新放入内部队列并重新解析<br/>不再次请求照片；第二件仍用原抓取臂<br/>之后 A2 复拍不会再交接首件"]
+        SECOND_HANDOVER -- "是：先检查原抓取臂Y范围" --> BACK_Y_ALLOWED{"第二件Y范围合法？"}
+        BACK_Y_ALLOWED -- "否" --> SECOND_RANGE_NO
+        BACK_Y_ALLOWED -- "是" --> SAVE_SECOND --> HAND_BODY --> HAND_SOURCE
+        HAND_SOURCE -- "左臂持有" --> LEFT_SOURCE --> RIGHT_RECEIVER --> RIGHT_APPROACH --> RIGHT_GRIP --> CAPTURE
+        HAND_SOURCE -- "右臂持有" --> RIGHT_SOURCE --> LEFT_RECEIVER --> LEFT_APPROACH --> LEFT_GRIP --> CAPTURE
+        CAPTURE --> SOURCE_RELEASE --> RECEIVER_RETREAT --> HAND_PRE --> REPLAY_SECOND --> ELBOW_EXCEPTION
+    end
 
-    PLACE_START([/scene/start: place]) --> PLACE_SELECT{有正面工件?}
-    PLACE_SELECT -- 有，左右都正面先左 --> PLACE_ORDER{本轮首件?}
-    PLACE_ORDER -- 是 --> PLACE_CAR[按坑位与持有臂映射站点 S1～S5<br/>HTTP ready、goto]
-    PLACE_SELECT -- 无，只有背面 --> PLACE_HANDOVER[躯干 body_home<br/>背面件交给空手并改记正面<br/>双臂回 pre]
-    PLACE_HANDOVER --> PLACE_HAND_CAR[HTTP 请求下一站或复查同站点]
-    PLACE_HAND_CAR --> PLACE_HAND_ACK[HTTP status 等待 arrived]
-    PLACE_HAND_ACK --> PLACE_PHOTO
-    PLACE_SELECT -- 无工件 --> PLACE_FINAL[躯干 body_home；双臂同步 home]
-    PLACE_FINAL --> PLACE_DONE([/scene/status: place_success])
-    PLACE_CAR --> PLACE_FIRST_ACK[HTTP status 等待 arrived]
-    PLACE_FIRST_ACK --> PLACE_PHOTO[躯干到 body_place_photo]
-    PLACE_ORDER -- 否 --> PLACE_NEXT_PHOTO[躯干到 body_place_photo]
-    PLACE_NEXT_PHOTO --> PLACE_NEXT_CAR[HTTP 请求下一站或复查同站点]
-    PLACE_NEXT_CAR --> PLACE_NEXT_ACK[HTTP status 等待 arrived]
-    PLACE_NEXT_ACK --> PLACE_TRIGGER
-    PLACE_PHOTO --> PLACE_TRIGGER[MQTT waitingforphoto 发布 place]
-    PLACE_TRIGGER --> PLACE_WAIT([等待新 MQTT position1 + orientation<br/>非 retained；body_base])
-    PLACE_WAIT --> PLACE_ROW{当前坑位 1～4 还是 5～8?}
-    PLACE_ROW -- 1～4 --> PLACE_ROW1[躯干按放置臂到 row1_body_place_left/right]
-    PLACE_ROW -- 5～8 --> PLACE_ROW2[躯干按放置臂到 row2_body_place_left/right]
-    PLACE_ROW1 --> PLACE_ARM[持有臂到专用放置关节预设]
-    PLACE_ROW2 --> PLACE_ARM
-    PLACE_ARM --> PLACE_ORIENT[按附着变换计算法兰完整姿态<br/>PTP 调姿，终点保持工件原点位置]
-    PLACE_ORIENT --> PLACE_MOVE[保持法兰姿态，直线到目标上方 5 cm<br/>等待 interval 后直线下降]
-    PLACE_MOVE --> PLACE_RELEASE[夹爪闭合到 0 mm并等待反馈]
-    PLACE_RELEASE --> PLACE_RETURN[直线退回预放置点<br/>该臂到 pre；坑位号加 1]
-    PLACE_RETURN --> PLACE_SELECT
-    PLACE_MOVE -. 控制拒绝或超时 .-> ERROR
-    PLACE_HANDOVER -. 故障或超时 .-> ERROR
-    class PLACE_DONE success;
+    subgraph BODY_PREP["⑤ 每次操作前的躯干准备：顺序 J6 → X → Z"]
+        direction TB
+        TURN_STAGE{"本次是第一件还是第二件？"}
+        FIRST_TURN{"第一件 Y 在 -0.10～0.10 m 内？<br/>外边界由 body_j6_y_min_m / max_m 配置"}
+        SECOND_TURN{"第二件是否需要小角度转腰？<br/>左臂：-0.05≤Y≤0.10 m<br/>右臂：-0.10≤Y＜0.05 m<br/>±0.10 m 外边界可配置"}
+        BODY_J6["读取新鲜躯干六轴关节反馈<br/>保持 J1～J5，只改 J6 绝对目标<br/>左臂 -0.5 rad；右臂 +0.5 rad<br/>幅值：body_j6_small_turn_rad；等待完成"]
+        BODY_X_RULE{"A1按原始position1.X，A2/A3按position2.X<br/>仅Y越界高倾角分支使用独立a3_body_x_*阈值<br/>73～84cm含边界前移10cm，超过84cm前移25cm<br/>其他分支沿用body_x_*参数<br/>分界参数 body_x_backward_threshold_m<br/>body_x_mid_forward_threshold_m / body_x_forward_threshold_m<br/>各直线运动均等待完成后，再判断 Z"}
+        BODY_BACK["X≤0.53 m：沿 body_base X 后移 0.20 m<br/>距离参数 body_x_backward_m"]
+        BODY_STILL["0.53＜X＜0.70 m：不平移 X"]
+        BODY_MID["普通：0.70≤X＜0.82 m；越界高倾角：0.70≤X≤0.84 m<br/>沿 body_base X 前移 0.10 m<br/>距离参数 body_x_mid_forward_m"]
+        BODY_FORWARD["普通：X≥0.82 m；越界高倾角：X>0.84 m<br/>沿 body_base X 前移 0.25 m<br/>距离参数 body_x_forward_m<br/>当前 launch 前移分界为 0.82 m"]
+        BODY_Z_GATE{"有效 position2.Z≤0.50 m<br/>且 body_z_lower_m＞0？"}
+        BODY_Z["读取最新 body_base 躯干位姿<br/>沿世界 Z 直线下降 body_z_lower_m<br/>默认 0.00 m，即关闭；等待完成"]
+        MOTION_FLOW{"当前记录的 flow？"}
+        FIRST_LEFT --> PREP_FLOW
+        FIRST_RIGHT --> PREP_FLOW
+        SECOND_ALLOWED -- "范围内" --> PREP_FLOW
+        PREP_FLOW{"当前flow为A2或A3？"}
+        PREP_FLOW -- "是" --> A2_J6 --> BODY_X_RULE
+        PREP_FLOW -- "否：A1" --> TURN_STAGE
+        TURN_STAGE -- "第一件" --> FIRST_TURN
+        TURN_STAGE -- "第二件" --> SECOND_TURN
+        FIRST_TURN -- "区间内" --> BODY_J6
+        FIRST_TURN -- "区间外：不转腰" --> BODY_X_RULE
+        SECOND_TURN -- "需要" --> BODY_J6
+        SECOND_TURN -- "不需要：保持 J6" --> BODY_X_RULE
+        BODY_J6 --> BODY_X_RULE
+        BODY_X_RULE -- "后移区间" --> BODY_BACK --> BODY_Z_GATE
+        BODY_X_RULE -- "无位移区间" --> BODY_STILL --> BODY_Z_GATE
+        BODY_X_RULE -- "中间前移区间" --> BODY_MID --> BODY_Z_GATE
+        BODY_X_RULE -- "大幅前移区间" --> BODY_FORWARD --> BODY_Z_GATE
+        BODY_Z_GATE -- "是" --> BODY_Z --> MOTION_FLOW
+        BODY_Z_GATE -- "否" --> MOTION_FLOW
+    end
 
-%% 背面件交接：先以 q_front = q_back * q_local_x_180 修正工件姿态，再保存接收臂附着变换；位置不变，无额外翻转运动。
+    subgraph APPROACH["⑥ A1/A2/A3 共用的目标运动与逆解重试"]
+        direction TB
+        A2_J6["A2/A3准备：position2.Y在默认±0.10m内才转J6<br/>左−0.5 / 右+0.5rad，其他五轴保持反馈<br/>X平移用position2.X，先完成第二件Y范围检查"]
+        A2_OPEN["圆心为position2，高侧水平外10mm，起点S.Z=真实高侧边沿Z−15mm，可配a3_high_side_drop_m<br/>夹爪闭合0mm并等到位，保留工具补偿<br/>a2_rank_candidates=true且允许绕Z：仅首段到悬停点比较最多24个完整PTP方案<br/>优先首段累计关节变化较小者；后七段不评分，锁定朝向逐段求解校验<br/>初始工具+Z朝body_base−Z，MQTT局部X投影定水平朝向"]
+        FLANGE_GOAL["把工件尖端目标换算为法兰目标<br/>默认工具局部 +Z 偏移 0.20 m<br/>position1 / position2 均使用本次同一只手臂"]
+        MOVE_P1["A1：a1_rank_candidates默认true<br/>最多24个局部Z候选先做完整PTP接近规划与硬约束校验<br/>按关节变化/限位/已启用Y边界余量评分，只执行最优已验证轨迹<br/>45秒候选间搜索预算，失败则拒绝；成功角度回传并锁定<br/>仅Y越界例外走专用肘部约束话题"]
+        P1_RESULT{"position1 运动结果？"}
+        P1_RETRY{"A1首段：尚未运动且可重试IK/限位拒绝？<br/>且仍有局部Z旋转候选？"}
+        P1_ROTATE["关闭评分时依次尝试局部Z旋转候选<br/>开启评分时比较剩余候选的接近轨迹<br/>保留工具偏移，重新PTP到position1<br/>仅Y越界例外每次仍检查肘部和工具尖端约束"]
+        SAVE_P1["保存成功的 position1 法兰目标、姿态与工具 Z 角<br/>回退时使用该目标，不重新计算回退点"]
+        P2_VALID{"position2 存在且非全零？"}
+        NO_P2(["仅 A1 可到达此出口：position1 完成后结束<br/>不发送夹爪命令、不自动附着、不进入完整回退<br/>未取得本轮抓取成功结果"])
+        P2_INTERVAL["等待 interval，默认 1.0 s"]
+        MOVE_P2["A1：保持成功目标姿态直线到position2<br/>仅Y越界例外继续限制左肘Y≤position2.y−0.03m、右肘Y≥position2.y+0.03m<br/>同时检查工具尖端左Y≤position2.y、右Y≥position2.y"]
+        P2_RESULT{"position2 运动结果？"}
+        P2_RETRY{"仅 A1：尚未运动且为可重试 IK / 限位拒绝？<br/>允许工具 Z 旋转，且重试未满 4 次？"}
+        P2_REPLAN["在 position1 处尝试下一个局部 Z 角<br/>回到更新后的 position1 目标<br/>再等待 interval 并重新规划 position2"]
+        P2_FLOW{"position2 已完成，当前 flow？"}
+        MOTION_FLOW -- "A1" --> OUTSIDE_PRE_GATE
+        OUTSIDE_PRE_GATE{"仅Y越界A1？"}
+        OUTSIDE_PRE_GATE -- "否" --> FLANGE_GOAL
+        OUTSIDE_PRE_GATE -- "是" --> OUTSIDE_PRE
+        OUTSIDE_PRE["按最终操作臂到同侧关节预备位<br/>右臂outside_grasp_right，左臂outside_grasp_left<br/>首次A1选臂仍用position1.Y<br/>角度来自arm_positions.json，等待任务completed<br/>每条新目标一次，重试/进给/回退不重复"]
+        OUTSIDE_PRE --> FLANGE_GOAL
+        OUTSIDE_PRE -. "拒绝/故障/停止/超时" .-> ERROR
+        MOTION_FLOW -- "A2：范围内八点" --> A2_OPEN --> A2_HOVER
+        MOTION_FLOW -- "A3：仅Y越界高倾角正/背面" --> HIGH_PRE
+        HIGH_PRE["本臂outside_grasp_left/right_high_inclination<br/>等待完成，每条目标一次；夹爪0mm到位"]
+        HIGH_PRE --> HIGH_LINE
+        HIGH_LINE["读取新鲜实际法兰姿态并固定<br/>工具尖端直线到目标T正上方30mm<br/>正面大圆高侧内10mm；背面小圆筒真实高侧<br/>target_pose_elbow，保留两项Y边界<br/>不搜索绕Z姿态，完成后才下降"]
+        HIGH_LINE --> HIGH_DESCENT
+        HIGH_DESCENT["保持首段锁定姿态与相同XY<br/>直线下降30mm到目标T<br/>H.Z=position2.Z+r×sinα<br/>正面r=81mm；背面r=40mm<br/>仍走target_pose_elbow并检查两项Y边界"]
+        HIGH_DESCENT --> HIGH_J7
+        HIGH_J7["两段直线完成后读取新鲜七轴反馈<br/>J1～J6保持实际值，仅J7=0rad<br/>target_joints_elbow，检查整个关节轨迹"]
+        HIGH_J7 --> A2_PRE
+        HIGH_PRE -. "拒绝/故障/停止/缺反馈" .-> ERROR
+        HIGH_LINE -. "未执行且无合法逆解" .-> IK_RECOVER
+        HIGH_LINE -. "其他拒绝/故障/停止/缺反馈" .-> ERROR
+        HIGH_DESCENT -. "未执行且无合法逆解" .-> IK_RECOVER
+        HIGH_DESCENT -. "其他拒绝/故障/停止/缺反馈" .-> ERROR
+        HIGH_J7 -. "拒绝/故障/停止/缺反馈" .-> ERROR
+        FLANGE_GOAL --> MOVE_P1 --> P1_RESULT
+        P1_RESULT -- "completed" --> SAVE_P1 --> P2_VALID
+        P1_RESULT -- "rejected 且尚未运动" --> P1_RETRY
+        P1_RETRY -- "是" --> P1_ROTATE --> MOVE_P1
+        P2_VALID -- "否：A1 缺失或全零占位" --> NO_P2
+        P2_VALID -- "是" --> P2_INTERVAL --> MOVE_P2 --> P2_RESULT
+        P2_RESULT -- "completed" --> P2_FLOW
+        P2_RESULT -- "rejected 且尚未运动" --> P2_RETRY
+        P2_RETRY -- "是" --> P2_REPLAN --> MOVE_P1
+    end
 
-%% 抓取收尾即通过 HTTP 请求站点；只有 arrived 后 scene 才继续机械臂动作。goto 超时使用同 requestId 重发。
+    subgraph A2_PROCESS["⑦ A2 拨动后收尾复拍"]
+        A2_HOVER["1.PTP到S上方100mm悬停<br/>允许首段旋转候选，成功后锁定目标姿态"]
+        A2_DOWN["2.直线下降100mm到S"]
+        A2_PUSH["3.高→低前拨80mm，PTP"]
+        A2_UP["4.Z上升100mm，PTP"]
+        A2_FORWARD["5.高→低前移40mm，PTP"]
+        A2_LOWER["6.Z下降80mm，PTP"]
+        A2_BACK["7.低→高回拨60mm，PTP"]
+        A2_EXIT["8.保持XY，Z上升100mm，PTP<br/>末点相对S：净前移60mm，Z+120mm"]
+        A2_PRE["操作臂回pre，等待完成"]
+        A2_RESET["夹爪0mm并等实际到位"]
+        A2_BODY["躯干直线恢复body_photo，等待完成"]
+        A2_PHOTO["不附着、不计数，保留工件和等待阶段<br/>发送grasp复拍"]
+        A2_HOVER --> A2_DOWN --> A2_PUSH --> A2_UP --> A2_FORWARD --> A2_LOWER --> A2_BACK --> A2_EXIT
+        A2_EXIT --> A2_PRE --> A2_RESET --> A2_BODY --> A2_PHOTO --> VISION_WAIT
+        A2_HOVER -. "无候选的规划拒绝且尚未运动" .-> IK_RECOVER
+        A2_DOWN -. "后续规划拒绝且尚未运动" .-> IK_RECOVER
+        A2_PUSH -. "后续规划拒绝且尚未运动" .-> IK_RECOVER
+        A2_UP -. "后续规划拒绝且尚未运动" .-> IK_RECOVER
+        A2_FORWARD -. "后续规划拒绝且尚未运动" .-> IK_RECOVER
+        A2_LOWER -. "后续规划拒绝且尚未运动" .-> IK_RECOVER
+        A2_BACK -. "后续规划拒绝且尚未运动" .-> IK_RECOVER
+        A2_EXIT -. "后续规划拒绝且尚未运动" .-> IK_RECOVER
+    end
+
+    subgraph A1_PROCESS["⑧ A1 正常抓取、回退与第一/第二件分支"]
+        direction TB
+        A1_GRIP["到达 position2 后，操作侧夹爪张开到 27 mm<br/>等待实际到位，或触发电流限制并稳定保持"]
+        A1_ATTACH["检查新鲜法兰反馈与后续运动订阅者<br/>保存原始MQTT position2工件位姿和实际法兰反馈<br/>T_F_W = inverse(T_B_F_grasp) × T_B_W_MQTT<br/>自动建立完整附着记录，后续当前法兰 × T_F_W跟踪<br/>无遮挡正面记 front；无遮挡背面记 back"]
+        A1_RETREAT["保持已选法兰姿态<br/>直线退回保存的 position1，等待完成"]
+        A1_J4["读取最新躯干关节反馈<br/>只将 J4 设为当前角度 +0.25 rad<br/>其余五轴保持；等待完成"]
+        A1_ORDER{"本次成功抓取是第一件还是第二件？"}
+        FIRST_FACE{"第一件视觉标签？"}
+        FRONT_PRE["第一件正面：记录已成功抓取 1 件<br/>双臂同步回 pre，等待完成"]
+        BACK_PRE["第一件背面：保存 back_first_arm<br/>仅首次抓取臂回 pre，等待完成<br/>收到第二条目标后才交接首件"]
+        FIRST_PHOTO_BODY["第一件必须直线恢复 body_photo<br/>即使本次未转腰或平移，也等待恢复完成"]
+        SECOND_WAIT_STATE["进入 awaiting_second_target<br/>保留第一件工件与附着记录<br/>下一条目标仍先检查标签、范围与 A1/A2"]
+        SECOND_PRE["第二件成功：记录累计 2 件<br/>双臂同步回 pre，等待完成<br/>即使第二条是背面，也不再交接"]
+        SECOND_BODY_GATE{"本次是否转过 J6、平移过 X 或下降过 Z？"}
+        SECOND_PHOTO_BODY["经 body/target_pose 直线恢复 body_photo<br/>等待完成；这里不再请求第三张抓取照片"]
+        P2_FLOW -- "A1" --> A1_GRIP --> A1_ATTACH --> A1_RETREAT --> A1_J4 --> A1_ORDER
+        A1_ORDER -- "第一件" --> FIRST_FACE
+        FIRST_FACE -- "无遮挡正面" --> FRONT_PRE --> FIRST_PHOTO_BODY
+        FIRST_FACE -- "无遮挡背面" --> BACK_PRE --> FIRST_PHOTO_BODY
+        FIRST_PHOTO_BODY --> SECOND_WAIT_STATE --> PHOTO_REQUEST
+        A1_ORDER -- "第二件" --> SECOND_PRE --> SECOND_BODY_GATE
+        SECOND_BODY_GATE -- "动过躯干" --> SECOND_PHOTO_BODY --> FINAL_BODY
+        SECOND_BODY_GATE -- "未动过" --> FINAL_BODY
+    end
+
+    subgraph GRASP_FINISH["⑨ 抓取收尾与首个放置站预请求"]
+        direction TB
+        FINAL_BODY["躯干六轴到 body_home，等待完成<br/>保持现有夹爪开度与工件记录"]
+        FINAL_ARMS["双臂同步到 home，等待完成<br/>收尾不再向夹爪发 0 mm"]
+        FIRST_PLACE_STATION["按下一坑位与持有臂计算首个放置站<br/>优先选 front：双侧 front 时选左臂<br/>只有 back 时按空手接收臂预告站点<br/>立即发起 HTTP 行车，不等待 place 命令"]
+        GRASP_RESULT{"第二件是否已跳过？"}
+        DONE_TWO(["/scene/status：state=scrap_success<br/>completed_grasps=2<br/>左右工件记录继续保留"])
+        DONE_ONE(["/scene/status：state=scrap_success<br/>completed_grasps=1<br/>只有首件完成，工件记录继续保留"])
+        FIRST_CAR_WAIT["scene 进入 car_wait 并等待首个放置站 arrived<br/>此时可提前发送 place，程序只排队请求<br/>行车期间不推进放置运动"]
+        PLACE_COMMAND_WAIT(["单独手动grasp且尚未收到place<br/>自动循环到站直接进入放置"])
+        SKIP_SECOND --> FINAL_BODY --> FINAL_ARMS --> FIRST_PLACE_STATION --> GRASP_RESULT
+        GRASP_RESULT -- "否" --> DONE_TWO --> FIRST_CAR_WAIT
+        GRASP_RESULT -- "是" --> DONE_ONE --> FIRST_CAR_WAIT
+        FIRST_CAR_WAIT -- "arrived 且自动循环或place已排队" --> PLACE_GATE
+        FIRST_CAR_WAIT -- "arrived，非循环且place未发送" --> PLACE_COMMAND_WAIT
+    end
+
+    subgraph PLACE_PROCESS["⑩ 放置：1～8 号坑、按臂选站、逐件拍照"]
+        direction TB
+        PLACE_CMD(["操作员：/scene/start 发送 place"])
+        PLACE_ENTRY{"当前 scene.state=car_wait？"}
+        PLACE_CAR_KIND{"是否仍在去 S6 的路上？"}
+        PLACE_QUEUE["首个放置站途中：仅排队 place<br/>保持原行车请求，等待 arrived"]
+        PLACE_GATE{"scene 与控制空闲，且 dry_run=false？<br/>放置预设齐全，有 front/back 工件？<br/>每个已记录工件均有对应附着位姿？"}
+        PLACE_SELECT{"是否还有工件？<br/>坑位号在 1～8 内？"}
+        PLACE_FACE{"是否存在 front 工件？"}
+        PLACE_SIDE["选 front 工件；左右均 front 时先左臂<br/>本件放完才推进一个坑位"]
+        PLACE_BACK["只有 back：要求另一臂为空<br/>躯干 body_home → 原臂交接预设 → 接收臂交接预设<br/>接收臂沿 +Y 6.5 cm 或 -Y 6.3 cm 靠近<br/>接收夹爪 27 mm 到位或电流保持<br/>保存修正后的附着变换，原夹爪 0 mm 到位释放<br/>接收臂退回交接预备位，双臂同步回 pre<br/>接收侧改记 front；放置交接不额外等待 interval"]
+        PLACE_STATION["按坑位与实际放置臂计算站点<br/>坑 1/5：右 S1、左 S2；坑 2/6：右 S2、左 S3<br/>坑 3/7：右 S3、左 S4；坑 4/8：右 S4、左 S5"]
+        PLACE_ORDER{"本件前是否刚完成交接？<br/>或是否为本轮首个放置件？"}
+        PLACE_PARK_FIRST["是：先 HTTP 到站并确认 arrived<br/>再躯干 PTP 到 body_place_photo，等待完成"]
+        PLACE_PHOTO_FIRST["否：后续直接放置正面件<br/>先躯干 PTP 到 body_place_photo，等待完成<br/>再 HTTP 到站并确认 arrived"]
+        PLACE_REQUEST["向 waitingforphoto 发送 place<br/>qos=0，retain=false<br/>进入 place_mqtt_wait"]
+        PLACE_MQTT(["等待 vs/workpiece/place_pose 新消息<br/>只接收非 retained 的 position1 + orientation<br/>body_base、单位米、xyzw 单位四元数<br/>不允许 position2；无效消息继续等待"])
+        PLACE_ROW{"当前坑位属于哪一排？"}
+        PLACE_ROW1["坑 1～4：躯干 PTP 到<br/>row1_body_place_left 或 right<br/>后缀由放置臂决定，不按目标 Y 分排"]
+        PLACE_ROW2["坑 5～8：躯干 PTP 到<br/>row2_body_place_left 或 right<br/>等待躯干任务完成"]
+        PLACE_ARM["持有臂到 workpiece_place_left / right<br/>按关节预设运动，等待完成"]
+        PLACE_ORIENT["结合工件到法兰的固定变换反算法兰完整姿态<br/>经 target_pose_ptp 对齐视觉 orientation<br/>调姿终点保持当前工件原点位置不变<br/>各关节由逆解决定，等待完成"]
+        PLACE_ABOVE["保持法兰姿态，反算目标法兰位置<br/>经 target_pose 直线到工件目标世界 Z 上方 5 cm<br/>保存悬停法兰目标，等待完成"]
+        PLACE_INTERVAL["等待 interval，默认 1.0 s"]
+        PLACE_DOWN["保持法兰姿态直线下降到放置目标<br/>使用当前侧附着偏移补偿，等待完成"]
+        PLACE_RELEASE["本侧夹爪闭合到 0 mm，等待实际到位<br/>清除本侧 face 与附着记录<br/>此时另一侧记录仍保留"]
+        PLACE_RETREAT["直线退回已保存的悬停法兰目标<br/>等待完成，再仅本侧手臂回 pre"]
+        PLACE_NEXT["本件放置动作全部完成后<br/>place_slot 加 1，重新检查剩余工件<br/>同一进程持续计数，scene 重启从坑 1 开始"]
+        PLACE_FINAL["无剩余工件：躯干六轴到 body_home<br/>再双臂同步到 home；逐步等待完成"]
+        PLACE_DONE(["/scene/status：state=place_success<br/>工件记录已随释放清空<br/>循环开启且坑位未满：自动start回S6<br/>持件全no放完也返回S6拍照确认；空手全no才结束"])
+        PLACE_DONE -- "循环开启且坑位未满" --> START_CMD
+        PLACE_CMD --> PLACE_ENTRY
+        PLACE_ENTRY -- "是" --> PLACE_CAR_KIND
+        PLACE_CAR_KIND -- "S6 进站中：拒绝 place" --> COMMAND_REJECT
+        PLACE_CAR_KIND -- "首个放置站途中" --> PLACE_QUEUE --> FIRST_CAR_WAIT
+        PLACE_ENTRY -- "否" --> PLACE_GATE
+        PLACE_COMMAND_WAIT -- "收到 place" --> PLACE_GATE
+        PLACE_GATE -- "通过" --> PLACE_SELECT
+        PLACE_SELECT -- "有工件且坑位可用" --> PLACE_FACE
+        PLACE_SELECT -- "无剩余工件" --> PLACE_FINAL --> PLACE_DONE
+        PLACE_FACE -- "有 front" --> PLACE_SIDE --> PLACE_STATION
+        PLACE_FACE -- "只有 back" --> PLACE_BACK --> PLACE_STATION
+        PLACE_STATION --> PLACE_ORDER
+        PLACE_ORDER -- "是" --> PLACE_PARK_FIRST --> PLACE_REQUEST
+        PLACE_ORDER -- "否" --> PLACE_PHOTO_FIRST --> PLACE_REQUEST
+        PLACE_OFFSET["按实际放置臂应用place.yaml中XYZ偏移<br/>body_base：视觉position1 + offset；默认0mm<br/>姿态保持，再反算法兰；悬停/下降/回退共用"]
+        PLACE_REQUEST --> PLACE_MQTT --> PLACE_OFFSET --> PLACE_ROW
+        PLACE_ROW -- "坑 1～4" --> PLACE_ROW1 --> PLACE_ARM
+        PLACE_ROW -- "坑 5～8" --> PLACE_ROW2 --> PLACE_ARM
+        PLACE_ARM --> PLACE_ORIENT --> PLACE_ABOVE --> PLACE_INTERVAL --> PLACE_DOWN --> PLACE_RELEASE --> PLACE_RETREAT --> PLACE_NEXT --> PLACE_SELECT
+    end
+
+    subgraph HTTP_RULES["⑪ 所有导航共用的 HTTP 规则与失败恢复"]
+        direction TB
+        HTTP_RULE["服务默认 http://6.6.7.6:8092，单请求超时 20 s<br/>新站：GET /ready → POST /goto → GET /status<br/>goto 使用 requestId、station、armSafe=true<br/>按 ready 公布的站点名称大小写发送"]
+        HTTP_RETRY["ready=false：每 1 s 再查，不发 goto<br/>goto accepted：每 0.5 s 查 status<br/>goto busy 或通信超时：保留同一 requestId 重试<br/>status moving / canceling：继续等，不推进机械臂"]
+        HTTP_SPECIAL["同站点且上次 arrived：只复查原 requestId 的 status<br/>status unknown：回 ready，通过后换新 requestId<br/>协议定位 error 只记录，不自动修正机械臂目标"]
+        HTTP_FAIL["goto rejected、status failed/canceled 或非法响应<br/>进入 car_failed，发布 failed 与 reason<br/>保留待执行步骤，禁止继续机械臂运动"]
+        HTTP_RETRY_CMD(["操作员检查后调用 /scene/car_retry，Trigger<br/>要求导航失败且控制节点静止"])
+        HTTP_RESUME["恢复原导航阶段并继续等待 arrived<br/>goto 被拒绝：沿用原编号重试<br/>failed/canceled：先 ready，再换新编号<br/>到站后接回原有进站或放置等待步骤"]
+        HTTP_RULE -. "执行规则" .-> HTTP_RETRY -. "特殊情况" .-> HTTP_SPECIAL
+        HTTP_FAIL --> HTTP_RETRY_CMD --> HTTP_RESUME
+        S6_REQUEST -. "HTTP 通用规则" .-> HTTP_RULE
+        FIRST_CAR_WAIT -. "HTTP 通用规则" .-> HTTP_RULE
+        PLACE_PARK_FIRST -. "HTTP 通用规则" .-> HTTP_RULE
+        PLACE_PHOTO_FIRST -. "HTTP 通用规则" .-> HTTP_RULE
+        S6_WAIT -- "导航失败" --> HTTP_FAIL
+        FIRST_CAR_WAIT -- "导航失败" --> HTTP_FAIL
+        PLACE_PARK_FIRST -- "导航失败" --> HTTP_FAIL
+        PLACE_PHOTO_FIRST -- "导航失败" --> HTTP_FAIL
+    end
+
+    subgraph END_PROCESS["⑫ 独立的手动 end 命令"]
+        direction TB
+        END_CMD(["操作员：/scene/start 发送 end"])
+        END_GATE{"scene 空闲、无附着工件、控制静止？<br/>dry_run=false，预设与订阅者齐全？"}
+        END_BODY["躯干六轴到 body_home，等待完成"]
+        END_ARMS["双臂同步到 home，等待完成"]
+        END_GRIPPERS["同时向左右夹爪发送 0 mm<br/>等待双方实际到位"]
+        END_DONE(["日志 end_completed；scene 回 idle"])
+        END_CMD --> END_GATE
+        END_GATE -- "通过" --> END_BODY --> END_ARMS --> END_GRIPPERS --> END_DONE
+    end
+
+    subgraph FEEDBACK["⑬ 全流程反馈、超时与异常出口"]
+        direction TB
+        STATUS_NOTE["/scene/status 为 String，其 data 是 JSON<br/>默认 2 Hz 持续发布，状态变化时立即发布<br/>运行中 state=running；错误 state=failed 并带 reason<br/>workpieces.left/right 为 front、back 或 null<br/>A1/A2、α 和具体动作写入节点日志"]
+        GRIP_NOTE["夹爪实际到位：反馈 valid、enabled、error_code=0<br/>at_target=true，实际与反馈目标距指令目标均≤2 mm<br/>允许电流保持的步骤仅为抓取/交接抓取及遮挡27 mm动作<br/>还须 target_active、current_limit_reached、holding_position<br/>反馈位置有限且接近保持目标；不能用此证明实物抓牢"]
+        MOTION_NOTE["各运动步骤以对应 task_id 的 completed 推进<br/>夹爪最长等待 15 s；运动终态最长等待 120 s<br/>需要位姿或关节反馈时，缺失/过期即拒绝继续<br/>抓取 body_photo 恢复使用直线 target_pose<br/>放置躯干预设使用 target_pose_ptp"]
+        RECONNECT["通信断连：保留当前动作、队列和工件记录<br/>进入 reconnect_waiting，不自动进入下一步"]
+        RECONNECT_CMD(["操作员检查后发布 /gento_control/reconnect，Empty"])
+        RECONNECT_WAIT["驱动重连成功，control 以新 task_id 重发中断任务<br/>scene 按 retry_of 接续当前步骤，再等 completed<br/>恢复中不重放已经完成的夹爪动作"]
+        COMMAND_REJECT(["拒绝本次命令并报告 failed 与 reason<br/>未满足入口条件，不启动本次请求<br/>拒绝消息不会取消之前已在执行的任务"])
+        ERROR(["停止后续流程；/scene/status 发布 failed 与 reason<br/>按日志检查原因；不把失败当作抓取或放置完成"])
+        START_GATE -- "未通过" --> COMMAND_REJECT
+        GRASP_GATE -- "未就绪 / 不在S6 / 查询失败 / 忙碌" --> COMMAND_REJECT
+        END_GATE -- "未通过" --> COMMAND_REJECT
+        PAYLOAD_GATE -- "无效或控制忙" --> ERROR
+        FLOW_A2 -- "缺失 / 全零 position2" --> ERROR
+        P1_RETRY -- "规划拒绝且候选耗尽" --> IK_RECOVER
+        IK_RECOVER["操作臂pre→躯干直线body_photo<br/>不增加J4，恢复完成向waitingforphoto发送非retained纯文本no并开放MQTT收件门控，继续等待合法目标，保留持件计数<br/>恢复完成返回原首/第二件等待阶段"]
+        IK_RECOVER -. "恢复失败" .-> ERROR
+        P2_RETRY -- "规划拒绝且次数耗尽" --> IK_RECOVER
+        P1_RESULT -- "已运动后失败 / fault / stopped" --> ERROR
+        P2_RESULT -- "已运动后失败 / fault / stopped" --> ERROR
+        PLACE_GATE -- "未通过" --> COMMAND_REJECT
+        PLACE_SELECT -- "坑位已超过 8 且仍有工件" --> ERROR
+        PHOTO_REQUEST -. "发布失败" .-> ERROR
+        A2_PHOTO -. "发布失败" .-> ERROR
+        PLACE_REQUEST -. "发布失败" .-> ERROR
+        GRIP_NOTE -. "无效 / 故障 / 未使能 / 超时" .-> ERROR
+        MOTION_NOTE -. "订阅缺失 / 反馈过期 / 失败 / 超时" .-> ERROR
+        MOTION_NOTE -. "通信断连的任务" .-> RECONNECT --> RECONNECT_CMD --> RECONNECT_WAIT
+    end
+
+    classDef input fill:#e3f2fd,stroke:#1565c0,color:#111;
+    classDef a1 fill:#e8f5e9,stroke:#388e3c,color:#111;
+    classDef a2 fill:#fff3e0,stroke:#ef6c00,color:#111;
+    classDef success fill:#c8e6c9,stroke:#2e7d32,color:#111;
+    classDef error fill:#ffebee,stroke:#c62828,color:#111;
+    classDef note fill:#f5f5f5,stroke:#757575,color:#333;
+    class START_CMD,GRASP_CMD,MANUAL_WAIT,VISION_WAIT,PLACE_CMD,PLACE_COMMAND_WAIT,END_CMD,HTTP_RETRY_CMD,RECONNECT_CMD input;
+    class FLOW_A1,A1_GRIP,A1_ATTACH,A1_RETREAT,A1_J4,FRONT_PRE,BACK_PRE,SECOND_PRE a1;
+    class FLOW_A2,FLOW_A2_OK,A2_OPEN,A2_HOVER,A2_DOWN,A2_PUSH,A2_UP,A2_FORWARD,A2_LOWER,A2_BACK,A2_EXIT,A2_PRE,A2_RESET,A2_BODY,A2_PHOTO a2;
+    class DONE_TWO,DONE_ONE,PLACE_DONE,END_DONE success;
+    class ERROR,HTTP_FAIL,COMMAND_REJECT error;
+    class HTTP_RULE,HTTP_RETRY,HTTP_SPECIAL,STATUS_NOTE,GRIP_NOTE,MOTION_NOTE,NO_P2 note;

@@ -246,7 +246,7 @@ class Feedback(Node):
             self.flush(self.trace['terminal'][1]['state'])
         elif self.trace and not self.trace['running'] and time.monotonic()-self.trace['received_at']>10:
             self.flush('not_started')
-        timeout=max(1.,3./self.last_raw['config'].get('publish_rate',20.)) if self.last_raw else 1.
+        timeout=max(1.25,3./self.last_raw['config'].get('publish_rate',20.)) if self.last_raw else 1.25
         if self.last_raw and time.monotonic()-self.last_receive>timeout and not self.warned:
             self.warned=True
             self.publish('joint_errors',String(data=json.dumps({'available':False,'reason':'Driver feedback timeout'})))

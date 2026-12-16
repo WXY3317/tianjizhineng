@@ -5,7 +5,7 @@ import math
 MAX_STEP_DEG = 1.0  # Same discontinuity bound as the Cartesian planner.
 
 
-def solve_step(engine, arm, matrix, reference, max_step_deg=MAX_STEP_DEG, endpoint=False):
+def solve_step(engine, arm, matrix, reference, max_step_deg=MAX_STEP_DEG, endpoint=False, guard=None):
     limits=engine.limits[arm]
 
     def attempt(seed):
@@ -31,6 +31,8 @@ def solve_step(engine, arm, matrix, reference, max_step_deg=MAX_STEP_DEG, endpoi
         rotation=max(abs(actual[i][j]-matrix[i][j]) for i in range(3) for j in range(3))
         if position>.0001 or rotation>.001:
             return None,params,f'IK residual too large: {position} m / {rotation}',False
+        if guard is not None and not guard(q):
+            return None,params,getattr(guard,'reason','IK elbow Y constraint violated'),True
         return q,params,None,False
 
     q,original,error,limit_error=attempt(reference)

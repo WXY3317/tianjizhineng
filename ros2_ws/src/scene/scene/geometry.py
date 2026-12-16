@@ -6,7 +6,7 @@ import re
 
 _BARE_KEYS = re.compile(r'([,{]\s*)(label|position1|position2|orientation)(\s*:)')
 VISION_LABELS = ('无遮挡正面', '无遮挡背面', '无遮挡侧面',
-                 '有遮挡正面', '有遮挡背面', '有遮挡侧面')
+                 '有遮挡正面', '有遮挡背面', '有遮挡侧面', '竖直')
 
 
 def _vector(value, names, label):
@@ -60,7 +60,7 @@ def parse_vision_message(payload):
 def route_targets(targets, *, label=None):
     """Choose one arm from position1 Y; omit an all-zero second placeholder."""
     routed = []
-    if label not in (None, '无遮挡正面', '无遮挡背面'):
+    if label not in (None, '无遮挡正面', '无遮挡背面', '有遮挡正面', '有遮挡背面'):
         raise ValueError(f'Unsupported grasp label: {label}')
     for index, target in enumerate(targets):
         position = target[0]
@@ -159,6 +159,21 @@ def rotate_vector(q, vector):
             vz + qw*tz + qx*ty - qy*tx)
 
 
+def classify_grasp(label, orientation, threshold_deg=30.):
+    """Compare the unoriented workpiece Z axis with body_base Z (0..90 deg)."""
+    if label not in ('无遮挡正面', '无遮挡背面'):
+        raise ValueError(f'Unsupported grasp label: {label}')
+    if not math.isfinite(threshold_deg) or not 0. < threshold_deg <= 90.:
+        raise ValueError('grasp_tilt_threshold_deg must be in (0, 90]')
+    q = _unit_quaternion(dict(zip('xyzw', orientation)), 'Workpiece orientation')
+    z = rotate_vector(q, (0., 0., 1.))
+    angle = math.degrees(math.atan2(math.hypot(z[0], z[1]), abs(z[2])))
+    # Roundoff at the threshold must not send an exact boundary into A1.
+    a2 = angle >= threshold_deg or math.isclose(
+        angle, threshold_deg, rel_tol=0., abs_tol=1e-9)
+    return ('A2' if a2 else 'A1'), angle
+
+
 def rotation_matrix(q):
     """Return the 3x3 body-frame rotation matrix for an xyzw quaternion."""
     q = _unit_quaternion(dict(zip('xyzw', q)), 'Orientation')
@@ -187,3 +202,97 @@ def workpiece_pose_from_flange(flange_position, flange_orientation, tool_offset_
     half = -math.radians(tool_z_rotation_deg) / 2.
     original_orientation = quaternion_multiply(q, (0., 0., math.sin(half), math.cos(half)))
     return tuple(a + b for a, b in zip(position, offset)), original_orientation
+
+
+def high_side_edge(center, orientation, diameter=.162):
+    """Highest point on the circular workpiece plane, in body_base metres."""
+    center = _vector(dict(zip('xyz', center)), 'xyz', 'Workpiece center')
+    if isinstance(diameter, bool) or not math.isfinite(diameter) or diameter <= 0:
+        raise ValueError('Invalid workpiece diameter')
+    q = _unit_quaternion(dict(zip('xyzw', orientation)), 'Workpiece orientation')
+    nx, ny, nz = rotate_vector(q, (0., 0., 1.))
+    if nz < 0:
+        nx, ny, nz = -nx, -ny, -nz
+    h = math.hypot(nx, ny)
+    if h < 1e-8:
+        raise ValueError('Workpiece has no unambiguous high side')
+    radius = diameter / 2.
+    return (center[0] - radius * nz * nx / h,
+            center[1] - radius * nz * ny / h,
+            center[2] + radius * h)
+
+
+def high_side_inset(center, orientation, diameter=.162, inset=.010):
+    """Move horizontally inward from the true high edge, keeping its Z."""
+    if isinstance(inset, bool) or not math.isfinite(inset) or inset < 0:
+        raise ValueError('Invalid high-side horizontal inset')
+    edge = high_side_edge(center, orientation, diameter)
+    q = _unit_quaternion(dict(zip('xyzw', orientation)), 'Workpiece orientation')
+    nx, ny, nz = rotate_vector(q, (0., 0., 1.))
+    if nz < 0:
+        nx, ny = -nx, -ny
+    h = math.hypot(nx, ny)
+    return (edge[0] + inset * nx / h, edge[1] + inset * ny / h, edge[2])
+
+
+def high_to_low_push(center, orientation, diameter=.162, outside=.010, distance=.150, high_side_drop=.015):
+    """Return horizontal push endpoints a configurable vertical distance below the true high-side edge."""
+    if not all(math.isfinite(v) and v > 0 for v in (diameter, distance)) or not math.isfinite(outside) or outside < 0:
+        raise ValueError('Invalid push diameter, outside clearance or distance')
+    if not math.isfinite(high_side_drop) or high_side_drop < 0:
+        raise ValueError('Invalid high-side drop')
+    q = _unit_quaternion(dict(zip('xyzw', orientation)), 'Workpiece orientation')
+    n = rotate_vector(q, (0., 0., 1.))
+    if n[2] < 0:
+        n = tuple(-v for v in n)
+    h = math.hypot(n[0], n[1])
+    if h < 1e-8 or n[2] < 1e-8:
+        raise ValueError('Workpiece has no unambiguous high side for horizontal push')
+    direction = (-n[0] / h, -n[1] / h)
+    radius_xy = diameter / 2 * n[2]
+    start = (center[0] + direction[0] * (radius_xy + outside),
+             center[1] + direction[1] * (radius_xy + outside),
+             center[2] + diameter / 2 * h - high_side_drop)
+    end = (start[0] - direction[0] * distance,
+           start[1] - direction[1] * distance, start[2])
+    return start, end
+
+
+def vertical_tool_orientation(orientation):
+    """Keep the MQTT local-X horizontal heading, with tool +Z at body_base -Z."""
+    q = _unit_quaternion(dict(zip('xyzw', orientation)), 'Workpiece orientation')
+    x_axis = rotate_vector(q, (1., 0., 0.))
+    if math.hypot(x_axis[0], x_axis[1]) > 1e-8:
+        heading = math.atan2(x_axis[1], x_axis[0])
+    else:
+        # At vertical local X, use projected local Y to resolve the heading.
+        y_axis = rotate_vector(q, (0., 1., 0.))
+        heading = math.atan2(y_axis[0], -y_axis[1])
+    return (math.cos(heading / 2), math.sin(heading / 2), 0., 0.)
+
+
+def relative_pose(reference_position, reference_orientation, position, orientation):
+    """Full T_reference^-1 * T_object; translation is expressed in reference axes."""
+    if (len(reference_position) != 3 or len(reference_orientation) != 4
+            or len(position) != 3 or len(orientation) != 4):
+        raise ValueError('Relative pose requires XYZ and xyzw pairs')
+    ref_p = _vector(dict(zip('xyz', reference_position)), 'xyz', 'Reference position')
+    ref_q = _unit_quaternion(dict(zip('xyzw', reference_orientation)), 'Reference orientation')
+    p = _vector(dict(zip('xyz', position)), 'xyz', 'Object position')
+    q = _unit_quaternion(dict(zip('xyzw', orientation)), 'Object orientation')
+    inverse = tuple(-v for v in ref_q[:3]) + (ref_q[3],)
+    return (rotate_vector(inverse, tuple(a-b for a,b in zip(p, ref_p))),
+            quaternion_multiply(inverse, q))
+
+
+def compose_pose(reference_position, reference_orientation, relative):
+    """Full T_reference * T_reference_object in the parent frame."""
+    if (len(reference_position) != 3 or len(reference_orientation) != 4
+            or len(relative) != 2 or len(relative[0]) != 3 or len(relative[1]) != 4):
+        raise ValueError('Composed pose requires XYZ and xyzw pairs')
+    p = _vector(dict(zip('xyz', reference_position)), 'xyz', 'Reference position')
+    q = _unit_quaternion(dict(zip('xyzw', reference_orientation)), 'Reference orientation')
+    offset = _vector(dict(zip('xyz', relative[0])), 'xyz', 'Relative position')
+    relative_q = _unit_quaternion(dict(zip('xyzw', relative[1])), 'Relative orientation')
+    return (tuple(a+b for a,b in zip(p, rotate_vector(q, offset))),
+            quaternion_multiply(q, relative_q))

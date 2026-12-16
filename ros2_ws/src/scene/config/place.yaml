@@ -1,0 +1,11 @@
+# 放置工件目标位置补偿；坐标轴为body_base，单位米（0.001 m = 1 mm）。
+# 按最终实际放置臂选取，视觉position1 + offset；姿态不变。
+# 默认0 mm；悬停/下降/回退均基于同一补偿目标，避免重复叠加。
+scene_vision_targets:
+  ros__parameters:
+    place_left_offset_x_m: -0.01
+    place_left_offset_y_m: 0.0
+    place_left_offset_z_m: 0.0
+    place_right_offset_x_m: 0.0
+    place_right_offset_y_m: 0.0
+    place_right_offset_z_m: 0.0

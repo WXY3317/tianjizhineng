@@ -2,7 +2,7 @@
 # Reuse confirmed zero positions and enable both grippers at startup.
 set -e
 
-workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="/usr/bin:$PATH"
 ros_setup="/opt/ros/${ROS_DISTRO:-humble}/setup.bash"
 if [[ ! -f "$ros_setup" ]]; then

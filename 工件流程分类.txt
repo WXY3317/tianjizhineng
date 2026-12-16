@@ -1,0 +1,119 @@
+当前命名：范围内八点拨动仍为A2；仅Y越界无遮挡正面/背面高倾角分支统一为A3，日志flow=A3、完成事件a3_completed。A3动作、选臂及安全约束保持；A3独立使用A3.yaml；专用参数统一使用a3_*，控制约束profile统一为a3_high_side。
+
+工件流程分类（按当前本地代码与配置）
+更新：2026-12-15
+
+一、判断依据
+
+• 范围只看原始 MQTT position2.x/y，边界包含在范围内。
+  当前 X=[0.46, 0.94] m，Y=[−0.25, +0.25] m。
+• α：工件局部Z轴与body_base Z轴的较小夹角，取0～90°；朝上/朝下均可视为平放。
+• θ：原始工件局部+Z在底座XOY面的投影方位角，+X=0°，朝+Y逆时针增加。
+  θ使用原始法线，不将朝下法线翻转；水平投影退化时不满足越界A1条件。
+• 当前范围内A1/A2分界为25°（A1.yaml中的grasp_tilt_threshold_deg）。
+• 当前仅Y越界A1/A3分界为40°（A3.yaml中的outside_grasp_tilt_threshold_deg）。
+• 以下数值以当前YAML为准；修改配置后需更新安装配置并重新启动。
+
+二、六类流程
+
+| 分类 | 条件 | 结果 |
+| --- | --- | --- |
+| 范围内A1 | 无遮挡正面/背面，α<25° | 夹取、附着、计数 |
+| 范围内普通A2 | position2.X和Y均在范围内，无遮挡正面/背面，α≥25° | 八点拨动，复拍，不计数 |
+| 范围内遮挡A1 | 有遮挡正面/背面，任意有效α | 夹取后回退释放，复拍，不计数 |
+| 仅Y越界受限A1 | X范围内、Y越界、α≤40°且满足下述θ条件；四类正背面/遮挡标签均适用 | 无遮挡夹取计数；有遮挡释放复拍 |
+| 仅Y越界正面A3 | X范围内、Y越界、无遮挡正面，α>40° | 操作162mm大圆高侧，复拍，不计数 |
+| 仅Y越界背面A3 | X范围内、Y越界、无遮挡背面，α>40° | 操作80mm小圆筒高侧，复拍，不计数 |
+
+受限A1的θ条件（端点包含）：
+• position2.y<−0.25 m：θ≥178°或θ≤2°（镜像正Y配置）。
+• position2.y>+0.25 m：θ≥358°或θ≤182°。A1.yaml的outside_a1_positive_y_heading_min_deg/max_deg当前为−2°和182°。
+
+先检查position2.X/Y范围。X越界时无抓取例外；X在范围内而Y越界时，只检查表中的受限A1和A3条件。
+例如position2=(0.922066, +0.266365, 0.309799) m，X在范围内、Y越界。
+α≈2.74°，θ≈1.70°。日志使用当时2°下限，因此记录outside_low_ignored；按当前配置这条通过受限A1分流条件。
+
+其余越界目标：忽略，向waitingforphoto发送no，不运动、不请求grasp，保留等待阶段及持件计数。
+“竖直”及其他非处理标签忽略；position2缺失、全零或位姿无效时拒绝执行。
+A3现指上述两类仅Y越界高倾角流程；不恢复早期已删除的A3侧移方案。
+
+三、各流程动作
+
+1. A1夹取
+准备→PTP到position1→等待interval（当前1秒）→保持所选姿态直线到position2
+→夹爪到27mm或满足电流保持条件→附着并计数→直线退回position1
+→躯干J4增加0.25rad→操作臂pre→按首/第二件规则复拍或收尾。
+
+A1接近段默认比较多个工具局部Z候选，综合关节变化、限位和已启用的Y边界余量选优。
+有遮挡A1：夹取后不附着、不计数；退回position1的XY、Z抬高6cm，夹爪闭合0mm释放
+→pre→body_photo→grasp复拍，不执行抓后的J4增量。
+仅Y越界A1：躯干准备后先到同侧outside_grasp_left/right预设，再执行上述A1动作及Y约束。
+
+2. 普通A2八点拨动
+以position2为162mm圆心，根据原始姿态计算真实高侧H。
+起点E：XY在H的水平外侧1cm，Z=H.z−1.5cm（沿body_base Z向下）。
+夹爪先到0mm；下表位移相对前一目标，均在body_base中：
+
+| 步骤 | 动作 | 规划方式 |
+| --- | --- | --- |
+| 1 | 到E正上方10cm悬停 | PTP，默认比较多候选，优先本段累计关节变化小的方案 |
+| 2 | 下降10cm到E | 直线 |
+| 3 | 水平向低侧拨动8cm | PTP |
+| 4 | 上升10cm | PTP |
+| 5 | 沿拨动方向前进4cm | PTP |
+| 6 | 下降8cm | PTP |
+| 7 | 沿拨动反方向回拨6cm | PTP |
+| 8 | 上升10cm | PTP |
+
+第2～8段保持首段选定朝向，按实际反馈逐段求解和检查，不参与首段选优。
+完成后：pre→夹爪0mm→body_photo→grasp复拍；不附着、不计数、不增加J4。
+普通A2不区分正背面的拨动几何，都使用162mm大圆；PTP不保证尖端途中走直线。
+
+3. 越界高倾角A3（正面/背面）
+躯干准备→outside_grasp_left/right_high_inclination预设→夹爪0mm。
+• 正面：计算162mm大圆真实高侧H，从H水平朝圆心内移1cm得到目标T，T.z=H.z。
+• 背面：原始position2直接作为80mm小圆筒端面圆心，按原始姿态算高侧H，T=H；不加轴向偏移。
+保持预备位到位后的实际工具姿态：直线到T上方3cm→直线下降3cm到T
+→按新鲜关节反馈仅J7设0rad，其他六轴保持→pre→夹爪0mm→body_photo→grasp复拍。
+本分支不做普通A2八点拨动，不搜索工具朝向，不附着、不计数。
+
+四、选臂、躯干与安全边界
+
+• 首次选臂：A1看position1.y，A2/A3看position2.y；Y≥0选左臂，Y<0选右臂。
+• 首件正面：第二件由另一臂处理；首件背面：收到合法第二件目标后先交接，再由原抓取臂处理第二件。
+  第二件右臂Y≥+0.05m或左臂Y<−0.05m时，在交接和运动前发送no并继续等待。
+  A1用position1.Y，A2/A3用position2.Y。详见抓取流程2.0.txt。
+• 躯干X准备：A1看position1.x，A2/A3看position2.x。
+  A1/普通A2：X≤53cm后移20cm；70≤X<86cm前移10cm；X≥86cm前移25cm，其余不移。
+  越界A3：X≤53cm后移20cm；73≤X≤84cm前移10cm；X>84cm前移25cm，其余不移。
+
+以下Y约束在body_base中检查整段轨迹，包含起点：
+| 分支 | 左臂 | 右臂 |
+| --- | --- | --- |
+| 仅Y越界A1的接近/进给/回退 | 肘Y≤position2.y−3cm；尖端Y≤position2.y | 肘Y≥position2.y+3cm；尖端Y≥position2.y |
+| 越界A3的两段直线及J7动作 | 肘Y<H.y−3cm；尖端Y≤H.y+2cm | 肘Y>H.y+3cm；尖端Y≥H.y−2cm |
+
+H.y始终取对应圆的真实高侧边沿，不取正面内移后的T.y。
+普通A1/A2没有额外的上述Y边界；所有运动保留关节限位、速度/加速度等原有检查。
+这些检查不等于完整护栏碰撞检测，也不保证实物抓牢。
+尚未执行的IK规划拒绝：按原重试规则处理，候选耗尽且满足恢复条件时，回pre→body_photo，发送no后继续等待当前件目标。
+越界A3两段直线无合法逆解且尚未执行时也回pre→body_photo；运行故障、停止、
+缺反馈、预备位/J7拒绝或恢复步骤失败均中止，不自动继续动作。
+
+五、配置与入口
+
+| 文件 | 用途 |
+| --- | --- |
+| ros2_ws/src/scene/config/A1.yaml | A1动作及共用躯干准备、交接、等待参数 |
+| ros2_ws/src/scene/config/A2.yaml | 普通A2几何、八段位移、夹爪及首段选优 |
+| ros2_ws/src/scene/config/A3.yaml | 越界A3倾角分界、目标几何、接近高度、J7及夹爪 |
+| ros2_ws/src/scene/config/arm_positions.json | pre、body_photo及outside等预设位姿/关节角 |
+| ros2_ws/src/scene/config/workpieceRange.yaml | 原始position2的矩形范围 |
+
+启动仍使用run_all_first.sh或run_all_second.sh；scene.launch.py加载三份YAML，不重复覆盖动作值。
+grasp准备：双夹爪0mm→双臂pre→body_photo→发送grasp请求拍照→等待目标。
+拍照返回四字段全为字符串no：空手执行end；有持件先放置，再返回S6拍照确认，背面持件先按条件交接。
+原始MQTT见mqtt_target_received日志；实际分流见grasp_started及outside_y_a1_routed、outside_y_a3_routed。
+本文件只保留当前分类；完整抓取/交接/收尾步骤见抓取流程2.0.txt，放置见放置流程说明。
+
+中央区域方位过滤：首件/第二件在运动及背面交接前，按实际抓取臂检查原始MQTT局部+Z的XY投影方位角（+X=0°、朝+Y逆时针）。A1取position1.Y，A2/A3取position2.Y；central_grasp_y_min_m < Y < central_grasp_y_max_m（默认−0.05～+0.05m，严格边界）且落在该臂central_grasp_{left,right}_heading_min/max_deg内时忽略（左默认[0,180]°、右[180,360]°，含端点，0=360）。参数统一在A1.yaml；XY投影为零时不触发。命中记录central_heading_ignored，向现有waitingforphoto话题发送非retained纯文本no，保留拍照许可、等待阶段及持件计数，继续等待合法目标，不进入交接或运动；发布失败沿用fault处理。

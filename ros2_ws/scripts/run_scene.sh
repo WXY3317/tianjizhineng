@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Start only the MQTT vision scene; the robot driver runs separately.
 set -e
-workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   cat <<'HELP'
-Usage: ./run_scene.sh [--build] [mqtt_host:=HOST] [mqtt_port:=PORT] [mqtt_topic:=TOPIC] [dry_run:=true|false] [interval:=SECONDS] [tool_tip_offset_z_m:=METRES] [body_x_forward_m:=METRES] [body_x_backward_m:=METRES] [body_z_lower_m:=METRES] [allow_tool_z_rotation:=true|false] [last_rotation_file:=PATH] [tool_z_angle_file:=PATH]
+Usage: ./scripts/run_scene.sh [--build] [mqtt_host:=HOST] [mqtt_port:=PORT] [mqtt_topic:=TOPIC] [dry_run:=true|false] [tool_tip_offset_z_m:=METRES] [a1_config_file:=PATH] [a2_config_file:=PATH] [a3_config_file:=PATH] [place_config_file:=PATH] [last_rotation_file:=PATH] [tool_z_angle_file:=PATH]
 Starts the vision MQTT scene only. Start robot and enabled grippers separately before real grasps.
-Defaults are defined by scene.launch.py. Use
+Action defaults are in config/A1.yaml, A2.yaml and A3.yaml; restart after updating installed configs. Launch options:
   ros2 launch scene scene.launch.py --show-args
 to see the values in the current installed version.
 --build builds the scene package before launch.

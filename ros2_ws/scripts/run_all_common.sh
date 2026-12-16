@@ -2,7 +2,7 @@
 # Shared startup logic for the two fixed gripper zero modes.
 set -euo pipefail
 
-workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$workspace_dir"
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
@@ -11,7 +11,7 @@ Usage: ./run_all_first.sh|./run_all_second.sh [--build] [robot_launch_argument:=
 run_all_first.sh  rehomes both grippers and enables them.
 run_all_second.sh reuses existing gripper zeros and enables them.
 Starts the dual-arm driver, feedback, control, and MQTT scene in the same session.
-Robot launch arguments are forwarded to run_real_robot.sh. Scene parameter
+Robot launch arguments are forwarded to scripts/run_real_robot.sh. Scene parameter
 defaults come from scene.launch.py; pass dry_run:=true for a preview.
 HELP
   exit 0
@@ -43,9 +43,9 @@ for package in gento_driver scene gripper; do
 done
 
 if [[ "$gripper_mode" == first ]]; then
-  ./run_gripper_frist.sh &
+  ./scripts/run_gripper_frist.sh &
 else
-  ./run_gripper_second.sh &
+  ./scripts/run_gripper_second.sh &
 fi
 gripper_pid=$!
 
@@ -58,7 +58,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-./run_real_robot.sh start_scene:=true "$@" &
+./scripts/run_real_robot.sh start_scene:=true "$@" &
 robot_pid=$!
 
 set +e

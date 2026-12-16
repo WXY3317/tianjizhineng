@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Start only the control node; reuse the running driver's SDK connection.
 set -e
-workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   cat <<'HELP'
-Usage: ./run_control_only.sh [--build] [--ros-args ...]
+Usage: ./scripts/run_control_only.sh [--build] [--ros-args ...]
 Starts only gento_control; does not connect the SDK or start driver/feedback.
 First start driver + feedback in another terminal:
-  ./run_feedback_only.sh
+  ./scripts/run_feedback_only.sh
 Then run this script. Do not start a second control node.
 --build builds gento_control and its workspace dependencies before starting.
 Remaining arguments are forwarded to ros2 run gento_control control.

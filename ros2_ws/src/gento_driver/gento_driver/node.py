@@ -27,7 +27,7 @@ from .conversions import finite
 from .engine import Engine
 from .native_ik import bind_native_ik
 from .sdk_ops import tracking_sample
-from .safety import validate_goal, line_error
+from .safety import validate_goal, line_error, EntryStateChanged
 from .body_kinematics import LunaBodyKinematics, pose_error
 from .body_cartesian import plan_body_line
 
@@ -154,6 +154,62 @@ class Bridge(Node):
                 'ready':not self.failed and not self.engine.faulted,
                 'heartbeat_task_id':self.heartbeat[1] if self.heartbeat and self.heartbeat[0]==self.session and time.monotonic()-self.heartbeat[2]<1. else None}
 
+    def elbow_model(self, arm):
+        """Read actual CCS dimensions through the sole SDK connection; fail closed."""
+        from gento_control.elbow import chain
+        if type(arm) is not int or arm not in (0, 1):
+            raise ValueError('Invalid elbow arm')
+        cache = getattr(self, '_elbow_geometry_cache', {})
+        key = (self.session, arm)
+        if key not in cache:
+            ret, kind = self.engine.robot.param_get_int(f'R.A{arm}.BASIC.Type')
+            self.engine.h.check(ret, 'Read elbow robot type')
+            if kind != 1017:
+                raise ValueError('Elbow constraint requires Pilot CCS geometry')
+            dimensions = []
+            for joint, field in ((0,'D'), (2,'D'), (4,'D'), (3,'A'), (7,'D')):
+                self.engine.check_cancel()
+                name = (f'R.A{arm}.FLANGE.{field}' if joint == 7
+                        else f'R.A{arm}.L{joint}.DH.{field}')
+                ret, value = self.engine.robot.param_get_float(name)
+                self.engine.h.check(ret, 'Read elbow DH dimensions')
+                dimensions.append(value)
+            finite(dimensions)
+            cache[key] = dimensions
+            self._elbow_geometry_cache = cache
+        joints, matrices = self.engine.sample()
+        model_fk, _ = chain(joints[arm], cache[key])
+        if (max(abs(model_fk[i][3]-matrices[arm][i][3]) for i in range(3)) > .1 or
+                max(abs(model_fk[i][j]-matrices[arm][i][j]) for i in range(3) for j in range(3)) > 1e-5):
+            raise ValueError('Elbow geometry does not match controller FK')
+        body = self.engine.sample_body()
+        return {'dimensions': cache[key], 'base': self.body_geometry.arm_bases_in_body(body)[arm],
+                'scale': self.c.sdk_length_to_m, 'body': body}
+
+    def elbow_guard(self, args, moving):
+        arm = args.get('elbow_arm')
+        if arm is None:
+            return None
+        if type(arm) is not int or list(moving) != [arm]:
+            raise ValueError('Invalid elbow constraint arm')
+        from gento_control.elbow import allowed, limit_y, tip_allowed, validate_tool_offset, constraint_reference
+        position2_y_m = args.get('position2_y_m')
+        constraint = args.get('y_constraint')
+        constraint_reference(position2_y_m, constraint)
+        limit_y(arm, position2_y_m)
+        offset_m = args.get('tool_tip_offset_z_m')
+        validate_tool_offset(offset_m)
+        model = self.elbow_model(arm)
+        def guard(q):
+            if not allowed(q, model, arm, position2_y_m, constraint):
+                guard.reason = 'IK elbow Y constraint violated'
+                return False
+            if not tip_allowed(q, model, arm, position2_y_m, offset_m, constraint):
+                guard.reason = 'IK tool-tip Y constraint violated'
+                return False
+            return True
+        return guard
+
     def query(self,request,response):
         with self.sdk_lock:
             response.session_id=self.session
@@ -206,6 +262,8 @@ class Bridge(Node):
                         rates=self.engine.read_body_rate_limits()
                         path,info=plan_body_line(current,args['matrix'],rates,self.engine.check_cancel)
                         result={'path':path.get(3,[]),'info':info}
+                    elif request.operation=='elbow_model':
+                        result=self.elbow_model(args['arm'])
                     elif request.operation=='ik':
                         matrices,starts,moving=args['matrices'],args['starts'],args['moving']
                         if len(matrices)!=2 or len(starts)!=2 or not moving or len(set(moving))!=len(moving) or any(a not in (0,1) for a in moving):
@@ -216,7 +274,9 @@ class Bridge(Node):
                         for q in starts:
                             if len(q)!=7: raise ValueError('Invalid IK reference')
                             finite(q)
-                        result=self.engine.solve(matrices,starts,moving)
+                        guard=self.elbow_guard(args,moving)
+                        result=(self.engine.solve(matrices,starts,moving,guard=guard) if guard is not None
+                                else self.engine.solve(matrices,starts,moving))
                     elif request.operation=='ik_endpoint':
                         arm=args['arm']
                         matrix=args['matrix']
@@ -229,7 +289,9 @@ class Bridge(Node):
                         current=self.snapshot()
                         if max(abs(a-b) for a,b in zip(reference,current['joints'][arm]))>.2:
                             raise ValueError('Arm moved since endpoint IK request; replan required')
-                        result=self.engine.solve_endpoint(arm,matrix,reference)
+                        guard=self.elbow_guard(args,[arm])
+                        result=(self.engine.solve_endpoint(arm,matrix,reference,guard=guard) if guard is not None
+                                else self.engine.solve_endpoint(arm,matrix,reference))
                     elif request.operation=='fk':
                         joints=args['joints']
                         if len(joints)!=2 or any(len(q)!=7 for q in joints):raise ValueError('Expected two seven-joint vectors')
@@ -283,14 +345,14 @@ class Bridge(Node):
             self.reserved=goal.task_id
             return GoalResponse.ACCEPT
 
-    def receive_stop(self, message, info):
+    def receive_stop(self, message, info=None):
         # Latch first: graph lookup and logging must never delay the stop request.
         self.stop_event.set()
-        gid = bytes(info.publisher_gid)
-        source = {'kind': 'topic', 'publisher_gid': gid.hex(), 'nodes': []}
+        gid = bytes(info.publisher_gid) if info is not None else None
+        source = {'kind': 'topic', 'publisher_gid': gid.hex() if gid is not None else None, 'nodes': []}
         try:
             for endpoint in self.get_publishers_info_by_topic('/gento_driver/stop'):
-                if bytes(endpoint.endpoint_gid) == gid:
+                if gid is not None and bytes(endpoint.endpoint_gid) == gid:
                     source['nodes'].append(endpoint.node_namespace.rstrip('/') + '/' + endpoint.node_name)
         except Exception as exc:
             source['lookup_error'] = str(exc)
@@ -319,6 +381,7 @@ class Bridge(Node):
                 success=False
                 reason+=f'; speed ratio restoration failed: {exc}'
                 self.failed=True
+                details = {}  # Failed restoration must never authorize replanning.
                 try:self.emergency_stop()
                 except Exception as stop_exc:reason+=f'; stop failed: {stop_exc}'
                 self.status('fault',task_id=active['goal'].task_id,reason=reason)
@@ -333,7 +396,9 @@ class Bridge(Node):
         except Exception: pass
         active['future'].set_result(result)
         with self.lock:
-            self.seen.add(active['goal'].task_id)
+            # A confirmed pre-execution entry refusal has not consumed the task.
+            if not (details or {}).get('retryable_entry', False):
+                self.seen.add(active['goal'].task_id)
             self.reserved=None
         self.active=None
 
@@ -401,10 +466,29 @@ class Bridge(Node):
                 self.engine.check_cancel()
                 if not self.alive(goal): raise ValueError('Control lost during upload')
                 mask=sum(1<<a for a in plans)
+                self.active['execution_requested'] = True
                 if self.engine.robot.runtime_run_traj(mask)!=mask: raise RuntimeError('Partial trajectory start')
             self.active['started']=time.monotonic()
             self.status('running',task_id=goal.task_id,objects=list(plans))
         except Exception as exc:
+            if isinstance(exc, EntryStateChanged) and not self.active.get('execution_requested'):
+                # Refusal is recoverable only while nothing has started, no stop
+                # or hardware fault is pending, and the controller is stationary.
+                try:
+                    self.engine.check_cancel()
+                    safe = (not self.failed and not self.engine.faulted and
+                            not self.stop_event.is_set() and self.alive(goal) and
+                            not handle.is_cancel_requested and
+                            all(o['state'] in (0,1) and not o['error_code']
+                                for o in self.snapshot()['objects'] if o['object_id'] in controlled))
+                except Exception:
+                    safe = False
+                if safe:
+                    self.engine.active = False
+                    details = {**exc.details, 'retryable_entry': True, 'execution_started': False}
+                    self.status('entry_replan_required', task_id=goal.task_id, reason=str(exc), **details)
+                    self.finish(False, str(exc), details)
+                    return
             self.emergency_stop()
             self.failed=True
             self.status('fault',task_id=goal.task_id,reason=str(exc))

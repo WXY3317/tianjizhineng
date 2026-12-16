@@ -5,6 +5,7 @@ import math
 import threading
 import time
 import uuid
+from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 
 import rclpy
@@ -63,6 +64,14 @@ class Control(Node):
                 lambda msg,a=arm:self.submit('pose',a,msg),1))
             self.subs.append(self.create_subscription(PoseStamped,f'{prefix}/{side}/target_pose_ptp',
                 lambda msg,a=arm:self.submit('pose_ptp',a,msg),1))
+            self.subs.append(self.create_subscription(String,f'{prefix}/{side}/target_pose_elbow',
+                lambda msg,a=arm:self.submit_elbow('pose_elbow',a,msg),1))
+            self.subs.append(self.create_subscription(String,f'{prefix}/{side}/target_pose_ptp_elbow',
+                lambda msg,a=arm:self.submit_elbow('pose_ptp_elbow',a,msg),1))
+            self.subs.append(self.create_subscription(String,f'{prefix}/{side}/target_pose_a1_ranked',
+                lambda msg,a=arm:self.submit_elbow('a1_ranked',a,msg),1))
+            self.subs.append(self.create_subscription(String,f'{prefix}/{side}/target_joints_elbow',
+                lambda msg,a=arm:self.submit_elbow('joints_elbow',a,msg),1))
             self.subs.append(self.create_subscription(JointState,f'{prefix}/{side}/target_joints',
                 lambda msg,a=arm:self.submit('joints',a,msg),1))
             self.subs.append(self.create_subscription(Vector3Stamped,f'{prefix}/{side}/rotate_tcp',
@@ -144,6 +153,59 @@ class Control(Node):
                 (self.command_max_age is not None and now-stamp>self.command_max_age*10**9)):
             raise ValueError('Stale/future target; send a fresh stamped command after completion')
 
+    def submit_elbow(self, kind, arm, message):
+        """Keep the target and its MQTT-derived bound in one atomic command."""
+        try:
+            from .elbow import limit_y, validate_tool_offset, constraint_reference
+            data = json.loads(message.data)
+            constrained = kind != 'a1_ranked' or data.get('constrained') is True
+            if kind == 'a1_ranked' and type(data.get('constrained')) is not bool:
+                raise ValueError('A1 ranking requires explicit constrained boolean')
+            position2_y_m = data.get('position2_y_m')
+            constraint = data.get("y_constraint")
+            if constrained:
+                limit_y(arm, position2_y_m)
+                constraint_reference(position2_y_m, constraint)
+            tool_tip_offset_z_m = data['tool_tip_offset_z_m']
+            validate_tool_offset(tool_tip_offset_z_m)
+            if kind == 'joints_elbow':
+                joints = JointState()
+                joints.header.frame_id = data['frame_id']
+                joints.header.stamp.sec = data['stamp']['sec']
+                joints.header.stamp.nanosec = data['stamp']['nanosec']
+                joints.name, joints.position = data['name'], data['joints_rad']
+                joint_target(arm, joints.name, joints.position)
+                self.submit(kind, arm, SimpleNamespace(header=joints.header,
+                    name=joints.name, position=joints.position, velocity=[], effort=[],
+                    elbow_position2_y_m=position2_y_m, tool_tip_offset_z_m=tool_tip_offset_z_m,
+                    y_constraint=constraint))
+                return
+            pose = PoseStamped()
+            pose.header.frame_id = data['frame_id']
+            pose.header.stamp.sec = data['stamp']['sec']
+            pose.header.stamp.nanosec = data['stamp']['nanosec']
+            xyz, q = data['position'], data['orientation']
+            if len(xyz) != 3 or len(q) != 4:
+                raise ValueError('Expected XYZ and xyzw')
+            pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = xyz
+            pose.pose.orientation.x, pose.pose.orientation.y, pose.pose.orientation.z, pose.pose.orientation.w = q
+            candidates = data.get('candidates', [])
+            if kind == 'a1_ranked':
+                from .a1_ranking import validate_candidates
+                validate_candidates(pose.pose, candidates)
+            rank_flow = data.get('rank_flow', 'A1')
+            if rank_flow not in ('A1', 'A2') or (rank_flow == 'A2' and (kind != 'a1_ranked' or constrained)):
+                raise ValueError('Invalid ranked flow or constrained A2 target')
+            if 'a2_waypoints' in data:
+                raise ValueError('A2 ranking accepts only the approach target')
+            self.submit(kind, arm, SimpleNamespace(header=pose.header, pose=pose.pose,
+                                                   elbow_position2_y_m=position2_y_m,
+                                                   tool_tip_offset_z_m=tool_tip_offset_z_m,
+                                                   y_constraint=constraint,
+                                                   constrained=constrained, rank_candidates=candidates, rank_flow=rank_flow))
+        except (ValueError, TypeError, KeyError, AssertionError) as exc:
+            self.status('rejected', reason=f'Invalid constrained target: {exc}')
+
     def submit(self,kind,arm,msg):
         try:
             self.check_stamp(msg)
@@ -160,13 +222,38 @@ class Control(Node):
         except Exception as exc: self.status('rejected',reason=str(exc))
 
     def run_task(self,kind,arm,msg):
+        """Retry only the driver's confirmed no-execution entry refusals."""
+        try:
+            for attempt in range(3):
+                retry = self._run_task_once(kind, arm, msg, entry_retry=attempt)
+                if not retry:
+                    return
+                if attempt == 2 or self.cancel.is_set():
+                    self.status('stopped' if self.cancel.is_set() else 'fault', terminal=True,
+                                reason='Trajectory entry still changed after 2 replans; no motion started')
+                    return
+                # Relative rotation tasks must retain their first absolute goal.
+                if kind == 'rotate_tcp' and self.saved_task:
+                    kind, arm, msg, _ = self.saved_task
+                self.status('entry_replanning', attempt=attempt+1,
+                            reason='Replanning the same target from fresh feedback; no motion started')
+                if self.cancel.wait(.05):
+                    self.status('stopped', terminal=True, reason='Entry replanning cancelled')
+                    return
+        finally:
+            with self.lock:
+                self.accept_after=self.get_clock().now().nanoseconds
+                self.busy=False
+
+    def _run_task_once(self,kind,arm,msg,entry_retry=0):
         handle=None
         submitted=False
         try:
             body_task=kind in ('body','body_pose','body_pose_ptp','body_pose_preview')
             snapshot_payload={'include_arm_limits':False, 'include_head_rates':kind=='head'} if body_task or kind=='head' else None
             snapshot=self.rpc('snapshot',snapshot_payload)
-            self.check_stamp(msg)
+            if entry_retry == 0:
+                self.check_stamp(msg)
             if not snapshot['config']['enable_control']: raise ValueError('Driver is feedback-only')
             if not snapshot['ready']: raise ValueError('Driver fault is latched; reset required')
             if snapshot['active_task']:raise ValueError('Driver busy; commands are not queued')
@@ -190,7 +277,7 @@ class Control(Node):
                 self.saved_task=('pose',arm,absolute,self.task_id)
                 plans,goals,info=planner.cartesian(arm,target)
                 lines=list(plans)
-            elif kind in ('pose','pose_ptp'):
+            elif kind in ('pose','pose_ptp','pose_elbow','pose_ptp_elbow','a1_ranked'):
                 expected=snapshot['config']['body_frame']
                 native=snapshot['config']['left_frame' if arm==0 else 'right_frame']
                 if msg.header.frame_id==expected:
@@ -203,14 +290,45 @@ class Control(Node):
                     target=pose_matrix(msg.pose,planner.c.sdk_length_to_m)
                 else:
                     raise ValueError(f'Expected frame {expected} or {native}')
-                if kind=='pose':
+                if kind == 'a1_ranked' and msg.header.frame_id != expected:
+                    raise ValueError('Ranked A1 target requires body_base frame')
+                if kind.endswith('_elbow') or (kind == 'a1_ranked' and msg.constrained):
+                    if msg.header.frame_id != expected:
+                        raise ValueError('Elbow-constrained target requires body_base frame')
+                    if getattr(msg, "y_constraint", None) is None:
+                        planner.configure_elbow(arm, msg.elbow_position2_y_m, msg.tool_tip_offset_z_m)
+                    else:
+                        planner.configure_elbow(arm, msg.elbow_position2_y_m, msg.tool_tip_offset_z_m, msg.y_constraint)
+                if kind == 'a1_ranked':
+                    from .a1_ranking import rank_candidates
+                    candidates=[]
+                    for candidate in msg.rank_candidates:
+                        pose=copy.deepcopy(msg.pose)
+                        pose.orientation.x,pose.orientation.y,pose.orientation.z,pose.orientation.w=candidate['orientation']
+                        matrix=body_target_to_sdk(pose_matrix(pose,planner.c.sdk_length_to_m),
+                                                 snapshot['arm_bases_in_body'][arm],planner.c.sdk_length_to_m)
+                        candidates.append({**candidate, 'matrix': matrix})
+                    if getattr(msg, 'rank_flow', 'A1') == 'A2':
+                        from .a1_ranking import rank_a2_candidates
+                        plans,target,info=rank_a2_candidates(planner,arm,candidates)
+                    else:
+                        plans,target,info=rank_candidates(planner,arm,candidates)
+                    goals=list(goals);goals[arm]=target
+                elif kind in ('pose','pose_elbow'):
                     plans,goals,info=planner.cartesian(arm,target)
                     lines=list(plans)
                 else:
                     plans,info=planner.pose_ptp(arm,target)
                     goals=list(goals)
                     goals[arm]=target
-            elif kind=='joints':
+            elif kind in ('joints', 'joints_elbow'):
+                if kind == 'joints_elbow':
+                    if msg.header.frame_id != snapshot['config']['body_frame']:
+                        raise ValueError('Constrained joint target requires body_base frame')
+                    if snapshot['objects'][2]['state'] not in (0,1):
+                        raise ValueError('Body must be stationary for constrained joint target')
+                    planner.configure_elbow(arm, msg.elbow_position2_y_m,
+                                            msg.tool_tip_offset_z_m, msg.y_constraint)
                 if msg.velocity or msg.effort: raise ValueError('Position targets only')
                 plans,info=planner.joint(arm,joint_target(arm,msg.name,msg.position))
             elif kind=='dual_joints':
@@ -254,6 +372,9 @@ class Control(Node):
                 if msg.velocity or msg.effort: raise ValueError('Position targets only')
                 plans={3:[body_target(msg.name,msg.position)]}
                 info={}
+            elbow_info = planner.validate_elbow(plans)
+            if elbow_info is not None:
+                info['elbow_constraint'] = elbow_info
             planner.check_cancel()
             if not plans:
                 self.status('completed',reason='Already at target')
@@ -301,16 +422,26 @@ class Control(Node):
             handle=self.wait(self.action.send_goal_async(goal))
             if not handle.accepted: raise ValueError('Driver rejected execution goal')
             submitted=True
-            self.status('running')
+            choice_details={'a1_choice':info['a1_choice']} if 'a1_choice' in info else {}
+            self.status('running',**choice_details)
             # Continue heartbeat while the task worker waits; the timer is in another callback group.
             result=self.wait(handle.get_result_async(),timeout=planner.c.timeout+10.).result
+            if not result.success:
+                try:
+                    refusal = json.loads(result.details)
+                except (ValueError, TypeError):
+                    refusal = {}
+                if (isinstance(refusal, dict) and refusal.get('code') == 'entry_state_changed'
+                        and refusal.get('retryable_entry') is True
+                        and refusal.get('execution_started') is False):
+                    return True
             if result.success:
                 self.saved_task=None
                 self.connection_lost=False
             elif 'disconnected' in result.message.lower():
                 self.connection_lost=True
             self.status('completed' if result.success else 'fault',reason=result.message,terminal=True,
-                        reconnect_required=self.connection_lost)
+                        reconnect_required=self.connection_lost,**choice_details)
         except Exception as exc:
             if 'disconnected' in str(exc).lower():
                 self.connection_lost=True
@@ -322,10 +453,6 @@ class Control(Node):
             elif submitted:
                 if self.context.ok():self.stop_pub.publish(Empty())
             self.status('stopped' if self.cancel.is_set() else ('rejected' if not submitted else 'fault'),reason=str(exc),terminal=True, reconnect_required=self.connection_lost)
-        finally:
-            with self.lock:
-                self.accept_after=self.get_clock().now().nanoseconds
-                self.busy=False
 
     def stop(self,_=None):
         self.cancel.set()

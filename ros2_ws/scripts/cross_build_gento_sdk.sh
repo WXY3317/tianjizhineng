@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cross-compile the vendor Python SDK without replacing the host library.
 set -euo pipefail
-workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 exec python3 - "$workspace_dir" "$@" <<'PY'
 import argparse
 import os
@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 workspace = Path(sys.argv[1])
-parser = argparse.ArgumentParser(prog='cross_build_gento_sdk.sh', description='Cross-compile Gento SDK for ARM Linux (default: ARM64).')
+parser = argparse.ArgumentParser(prog='scripts/cross_build_gento_sdk.sh', description='Cross-compile Gento SDK for ARM Linux (default: ARM64).')
 parser.add_argument('--arch', choices=('arm64', 'armhf'), default='arm64',
                     help='arm64: 64-bit aarch64; armhf: 32-bit ARM hard-float')
 parser.add_argument('--sdk-root', type=Path, default=workspace.parent / 'tianji-robot-SDK')

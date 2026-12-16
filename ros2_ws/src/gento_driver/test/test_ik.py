@@ -107,3 +107,23 @@ def test_endpoint_ik_can_select_a_distant_legal_branch():
     assert solution[1]>=5.
     assert max(abs(a-b) for a,b in zip(solution,REFERENCE))<=20.
     assert any(seed[1]>=5. for seed in calls)
+
+
+def test_endpoint_rejects_elbow_violation_and_recovers_another_sdk_candidate():
+    def solver(arm,p):
+        success(p)
+        if p.m_Input_IK_RefJoint[1]<=0:
+            p.m_OutPut_Result_Num=1
+            p.m_OutPut_AllJoint[0]=1.;p.m_OutPut_AllJoint[1]=.5
+        return p
+    engine=hardware(solver)
+    q=engine.solve_endpoint(0,POSE,REFERENCE,guard=lambda q:q[1]>=.5)
+    assert q[1]>=.5
+
+
+def test_elbow_constraint_failure_never_returns_unconstrained_solution():
+    engine=hardware(lambda arm,p:success(p))
+    with pytest.raises(ValueError,match='elbow Y constraint'):
+        engine.solve_endpoint(0,POSE,REFERENCE,guard=lambda q:False)
+    with pytest.raises(ValueError,match='elbow Y constraint'):
+        engine.solve([POSE,POSE],[REFERENCE,[0.]*7],moving=[0],guard=lambda q:False)

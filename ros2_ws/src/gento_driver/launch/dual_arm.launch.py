@@ -28,7 +28,7 @@ def default_sdk_root():
 
 def generate_launch_description():
     # 各项为（默认值，参数类型）；可在启动时用 参数名:=值 覆盖。
-    # 例如：./run_real_robot.sh body_cartesian_speed:=0.02
+    # 例如：./scripts/run_real_robot.sh body_cartesian_speed:=0.02
     # 节点将这些参数声明为只读，修改后需重启节点；所有数值参数必须为有限正数。
     defaults = {
         # SDK 根目录，包含 PYTHON_SDK/GentoRobot.py；优先读取 GENTO_SDK_ROOT，否则向上查找。
@@ -41,8 +41,8 @@ def generate_launch_description():
         # 手臂/头部启动 POSITION 比例及离线规划速度百分比：12.0=12%，允许 (0,100]；不是末端 m/s。
         # 已校验轨迹播放时临时使用 SDK 全局 100%，避免重复限速；结束/停止后恢复。
         'speed': ('12.0', float),
-        # 手臂/头部启动 POSITION 比例及离线规划加速度百分比：5.0=5%，允许 (0,10]；播放时同上。
-        'acc': ('6.0', float),
+        # 手臂/头部启动 POSITION 比例及离线规划加速度百分比：9.0=9%，允许 (0,10]；播放时同上。
+        'acc': ('9.0', float),
         # 躯干 POSITION 比例及离线规划速度/加速度百分比，独立于手臂，范围 (0,10]。
         'body_speed': ('8.0', float),
         'body_acc': ('6.0', float),

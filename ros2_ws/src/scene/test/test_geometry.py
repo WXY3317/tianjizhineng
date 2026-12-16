@@ -121,3 +121,71 @@ def test_undo_tool_z_rotation_uses_current_orientation():
 def test_invalid_vision_pose_is_rejected(payload):
     with pytest.raises(ValueError):
         parse_targets(payload)
+
+
+@pytest.mark.parametrize('tilt',[46.,60.,80.,90.,120.])
+@pytest.mark.parametrize('heading',[0.,75.,180.,280.])
+def test_true_high_side_is_on_plane_at_radius_and_highest(tilt,heading):
+    from scene.geometry import high_side_edge, rotate_vector, quaternion_multiply
+    t=math.radians(tilt)/2.;h=math.radians(heading)/2.
+    q=quaternion_multiply((0.,0.,math.sin(h),math.cos(h)),(math.sin(t),0.,0.,math.cos(t)))
+    center=(.8,-.3,.4)
+    point=high_side_edge(center,q)
+    delta=[b-a for a,b in zip(center,point)]
+    n=rotate_vector(q,(0.,0.,1.))
+    assert sum(a*b for a,b in zip(n,delta))==pytest.approx(0.,abs=1e-12)
+    assert math.sqrt(sum(v*v for v in delta))==pytest.approx(.081)
+    assert point[2]==pytest.approx(.4+.081*abs(math.sin(math.radians(tilt))))
+    # Reversing the face normal represents the same physical plane and edge.
+    opposite=quaternion_multiply(q,(1.,0.,0.,0.))
+    assert high_side_edge(center,opposite)==pytest.approx(point)
+
+
+@pytest.mark.parametrize('diameter',[.1,.162,.2])
+def test_true_high_side_respects_diameter(diameter):
+    from scene.geometry import high_side_edge
+    half=math.radians(60.)/2.
+    p=high_side_edge((.8,-.3,.4),(math.sin(half),0.,0.,math.cos(half)),diameter)
+    assert p==pytest.approx((.8,-.3+diameter/2.*.5,.4+diameter/2.*math.sqrt(.75)))
+
+
+@pytest.mark.parametrize('center,q,diameter',[
+    ((.8,-.3,float('nan')),(0.,0.,0.,1.),.162),
+    ((.8,-.3,.4),(0.,0.,0.,0.),.162),
+    ((.8,-.3,.4),(0.,0.,0.,1.),.162),
+    ((.8,-.3,.4),(.5,0.,0.,math.sqrt(.75)),0.),
+])
+def test_true_high_side_rejects_invalid_or_flat_geometry(center,q,diameter):
+    from scene.geometry import high_side_edge
+    with pytest.raises(ValueError):high_side_edge(center,q,diameter)
+
+
+@pytest.mark.parametrize('tilt',[46.,60.,80.,90.,120.])
+@pytest.mark.parametrize('heading',[0.,75.,180.,280.])
+def test_high_side_inset_is_horizontal_inward_and_keeps_true_edge_z(tilt,heading):
+    from scene.geometry import high_side_edge,high_side_inset,rotate_vector,quaternion_multiply
+    t=math.radians(tilt)/2.;h=math.radians(heading)/2.
+    q=quaternion_multiply((0.,0.,math.sin(h),math.cos(h)),(math.sin(t),0.,0.,math.cos(t)))
+    center=(.8,-.3,.4)
+    edge=high_side_edge(center,q)
+    target=high_side_inset(center,q)
+    n=rotate_vector(q,(0.,0.,1.))
+    if n[2]<0:n=tuple(-v for v in n)
+    horizontal=math.hypot(n[0],n[1])
+    assert target==pytest.approx((edge[0]+.01*n[0]/horizontal,edge[1]+.01*n[1]/horizontal,edge[2]))
+    assert math.hypot(target[0]-edge[0],target[1]-edge[1])==pytest.approx(.01)
+    assert target[2]==edge[2]
+
+
+@pytest.mark.parametrize('inset',[0.,.005,.02])
+def test_high_side_inset_configurable_distance(inset):
+    from scene.geometry import high_side_edge,high_side_inset
+    q=(.5,0.,0.,math.sqrt(.75));c=(.8,-.3,.4)
+    edge=high_side_edge(c,q)
+    assert high_side_inset(c,q,inset=inset)==pytest.approx((edge[0],edge[1]-inset,edge[2]))
+
+
+@pytest.mark.parametrize('inset',[-.01,float('nan'),float('inf'),True])
+def test_high_side_inset_rejects_invalid_distance(inset):
+    from scene.geometry import high_side_inset
+    with pytest.raises(ValueError):high_side_inset((.8,-.3,.4),(.5,0.,0.,math.sqrt(.75)),inset=inset)

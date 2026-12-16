@@ -24,6 +24,11 @@ class Planner:
         self.limits=snapshot['limits']
         self.cartesian_rate_limits={int(a):v for a,v in snapshot.get('controller_limits',{}).items()}
         self.on_retime=None
+        self.elbow_model=None
+        self.elbow_arm=None
+        self.y_constraint=None
+        self.elbow_position2_y_m=None
+        self.tool_tip_offset_z_m=None
 
     def check_cancel(self):
         if self.cancel.is_set(): raise ValueError('Planning cancelled')
@@ -33,7 +38,12 @@ class Planner:
 
     def solve(self,matrices,starts,moving=(0,1)):
         self.check_cancel()
-        result=self.rpc('ik',{'matrices':matrices,'starts':starts,'moving':list(moving)})
+        payload={'matrices':matrices,'starts':starts,'moving':list(moving)}
+        if self.elbow_model is not None:
+            payload.update(elbow_arm=self.elbow_arm, position2_y_m=self.elbow_position2_y_m,
+                           tool_tip_offset_z_m=self.tool_tip_offset_z_m,
+                           y_constraint=self.y_constraint)
+        result=self.rpc('ik',payload)
         self.check_cancel()
         return result
 
@@ -46,11 +56,39 @@ class Planner:
     def pose_ptp(self, arm, matrix):
         """Solve only the endpoint, then interpolate a validated joint path."""
         self.check_cancel()
-        target=self.rpc('ik_endpoint',{'arm':arm,'matrix':matrix,
-                                       'reference':self.snapshot['joints'][arm]})
+        payload={'arm':arm,'matrix':matrix,'reference':self.snapshot['joints'][arm]}
+        if self.elbow_model is not None:
+            payload.update(elbow_arm=self.elbow_arm, position2_y_m=self.elbow_position2_y_m,
+                           tool_tip_offset_z_m=self.tool_tip_offset_z_m,
+                           y_constraint=self.y_constraint)
+        target=self.rpc('ik_endpoint',payload)
         self.check_cancel()
         plans,info=self.joint(arm,target)
         return plans,{'path_type':'joint_ptp','endpoint_joints_deg':target,**info}
+
+    def configure_elbow(self, arm, position2_y_m, tool_tip_offset_z_m, constraint=None):
+        from .elbow import limit_y, validate_tool_offset, constraint_reference
+        validate_tool_offset(tool_tip_offset_z_m)
+        self.tool_tip_offset_z_m = tool_tip_offset_z_m
+        limit_y(arm, position2_y_m)
+        constraint_reference(position2_y_m, constraint)
+        self.y_constraint = constraint
+        self.elbow_position2_y_m = position2_y_m
+        self.check_cancel()
+        self.elbow_model = self.rpc('elbow_model', {'arm': arm})
+        self.elbow_arm = arm
+        if max(abs(a-b) for a,b in zip(self.elbow_model['body'], self.snapshot['body'])) > .2:
+            raise ValueError('Body moved before elbow-constrained planning')
+
+    def validate_elbow(self, plans, samples=None):
+        if self.elbow_model is not None:
+            from .elbow import check_path
+            path = plans.get(self.elbow_arm, [])
+            result = check_path(path, self.elbow_model, self.elbow_arm, self.elbow_position2_y_m,
+                                self.tool_tip_offset_z_m, self.y_constraint, samples=samples,
+                                checkpoint=self.check_cancel)
+            self.check_cancel()
+            return result
 
     def body_pose(self,matrix):
         self.check_cancel()

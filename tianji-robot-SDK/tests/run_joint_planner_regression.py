@@ -1,4 +1,4 @@
-"""Run offline after: bash ros2_ws/build_gento_sdk.sh"""
+"""Run offline after: bash ros2_ws/scripts/build_gento_sdk.sh"""
 from pathlib import Path
 import subprocess
 import tempfile

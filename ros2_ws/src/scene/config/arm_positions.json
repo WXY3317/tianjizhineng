@@ -67,5 +67,21 @@
     "name": "home",
     "left": [2.5, -1.45, -1.62, -2.50, 0.0, -0.5, 0.0],
     "right": [-2.5, -1.45, 1.62, -2.50, 0.0, -0.5, 0.0]
+  },
+  "12":{
+    "name": "outside_grasp_left",
+    "left": [1.6, 1.57, -1.57, -1.7, 0.0, -0.0, -0.0]
+  },
+  "13": {
+    "name": "outside_grasp_right",
+    "right": [-1.6, 1.57, 1.57, -1.7, 0.0, -0.0, -0.0]
+  },
+  "14": {
+    "name": "outside_grasp_left_high_inclination",
+    "left": [1.6, 1.57, -1.57, -1.7, 0.0, 0.0, -0.3]
+  },
+  "15": {
+    "name": "outside_grasp_right_high_inclination",
+    "right": [-1.6, 1.57, 1.57, -1.7, 0.0, 0.0, 0.3]
   }
 }

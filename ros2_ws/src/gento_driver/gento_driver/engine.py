@@ -233,20 +233,20 @@ class Engine:
         if self.cancel_requested.is_set():
             raise ValueError("Motion cancelled by stop request")
 
-    def solve(self, matrices, starts, moving=(0, 1)):
+    def solve(self, matrices, starts, moving=(0, 1), guard=None):
         from .ik import solve_step
         targets=[]
         for arm in (0,1):
             self.check_cancel()
-            targets.append(solve_step(self,arm,matrices[arm],starts[arm]) if arm in moving else list(starts[arm]))
+            targets.append(solve_step(self,arm,matrices[arm],starts[arm],guard=guard) if arm in moving else list(starts[arm]))
         return targets
 
-    def solve_endpoint(self, arm, matrix, reference):
+    def solve_endpoint(self, arm, matrix, reference, guard=None):
         """Find a legal endpoint IK without requiring a Cartesian path to it."""
         from .ik import solve_step
         self.check_cancel()
         return solve_step(self, arm, matrix, reference,
-                          max_step_deg=float('inf'), endpoint=True)
+                          max_step_deg=float('inf'), endpoint=True, guard=guard)
 
     def sample_body(self, data=None):
         if self.robot.check_link_state() != 1:

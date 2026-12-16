@@ -106,7 +106,7 @@ print('1/4 Verify remote ARM64 environment', flush=True)
 remote_script(preflight)
 
 print('2/4 Cross-compile ARM64 SDK', flush=True)
-command = [str(workspace / 'cross_build_gento_sdk.sh'), '--arch', 'arm64', '--compiler', compiler]
+command = [str(workspace / 'scripts/cross_build_gento_sdk.sh'), '--arch', 'arm64', '--compiler', compiler]
 if sysroot is not None:
     command += ['--sysroot', str(sysroot.expanduser().resolve())]
 run(command, env=env)
@@ -158,7 +158,10 @@ remote_script('python3 - <<\'VERIFY_ARM_SDK\'\n' + verify + 'VERIFY_ARM_SDK\n')
 if not args.skip_remote_build:
     print('4/4 Build all ROS packages on ARM64 host (no robot connection)', flush=True)
     # rsync intentionally keeps unrelated files; retire only known removed implementations.
-    obsolete = ['src/gento_dual_arm',
+    obsolete = ['src/scene/config/outside_A2.yaml',
+                'install/scene/share/scene/config/outside_A2.yaml',
+                'install_real/scene/share/scene/config/outside_A2.yaml',
+                'src/gento_dual_arm',
                 'build_real/gento_dual_arm',
                 'install_real/gento_dual_arm',
                 'build/gento_dual_arm',

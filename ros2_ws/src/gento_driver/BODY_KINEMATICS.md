@@ -155,7 +155,7 @@ driver 对执行请求独立检查起点、限位、模式、心跳和最大变�
 先启动 driver、feedback、control（在 `ros2_ws` 目录）：
 
 ```bash
-./run_real_robot.sh --build
+./scripts/run_real_robot.sh --build
 ```
 
 在另一个已加载 ROS 和工作空间环境的终端读取当前位置：

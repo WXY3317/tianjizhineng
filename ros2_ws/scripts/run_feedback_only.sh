@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Real dual-arm SDK bridge only; never starts the local simulator.
+# Start driver + feedback with execution enabled; start control separately.
 set -e
-workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+workspace_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 project_dir="$(dirname -- "$workspace_dir")"
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   cat <<'HELP'
-Usage: ./run_real_robot.sh [--build] [ip:=CONTROLLER_IPV4] [name:=value ...]
+Usage: ./scripts/run_feedback_only.sh [--build] [ip:=CONTROLLER_IPV4] [name:=value ...]
 Default IP is configured in src/gento_driver/launch/dual_arm.launch.py (CONTROLLER_IP).
-Connects and publishes feedback. Valid targets execute directly.
-Use start_control:=false to start driver + feedback with control enabled,
-then start ./run_control_only.sh in another terminal.
---build builds driver, control, feedback and scene packages before launch.
+Starts driver + feedback with motion execution enabled, but no control node.
+Performs startup recovery and POSITION initialization; does not send a target.
+Start ./scripts/run_control_only.sh in another terminal to plan and execute motion.
+--build builds driver, control and feedback packages before launch.
 Options are forwarded to ros2 launch gento_driver dual_arm.launch.py.
 HELP
   exit 0
@@ -24,7 +24,7 @@ fi
 source "$ros_setup"
 cd "$workspace_dir"
 if [[ "${1:-}" == "--build" ]]; then
-  colcon --log-base log build --base-paths src --packages-up-to gento_driver scene \
+  colcon --log-base log build --base-paths src --packages-up-to gento_driver \
     --build-base build --install-base install --symlink-install
   shift
 fi
@@ -44,4 +44,5 @@ if [[ ! -f install/gento_driver/share/gento_driver/package.xml ]]; then
   exit 1
 fi
 source install/setup.bash
-exec ros2 launch gento_driver dual_arm.launch.py "sdk_root:=$sdk_root" "$@" "enable_control:=true"
+exec ros2 launch gento_driver dual_arm.launch.py "sdk_root:=$sdk_root" "$@" \
+  "enable_control:=true" "start_feedback:=true" "start_control:=false"

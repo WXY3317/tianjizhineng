@@ -1,11 +1,130 @@
-抓取流程 2.0（按当前 scene 代码整理）
-入口：启动程序后，发送 `ros2 topic pub --once /scene/start std_msgs/msg/String '{data: start}'`，仅通过 HTTP 请求小车到 S6；到站后手动发送 `ros2 topic pub --once /scene/start std_msgs/msg/String '{data: grasp}'` 才开始抓取准备。到站不自动抓取，提前 grasp 不排队。scene 等待双夹爪闭合到 0 mm、双臂同步到 `pre`、躯干到 `body_photo`，完成后向 MQTT `waitingforphoto` 发送非 retained 文本 `grasp`，再接收 `vs/workpiece/6d_pose` 的第一条抓取目标。整机启动脚本会使能夹爪；单独启动 scene 时，抓取前也必须确认夹爪已使能。以下默认使用 `scene.launch.py` 参数，实际运行值可由启动参数覆盖。
+当前命名：范围内八点拨动仍为A2；仅Y越界无遮挡正面/背面高倾角分支统一为A3，日志flow=A3、完成事件a3_completed。A3动作、选臂及安全约束保持；A3独立使用A3.yaml；专用参数统一使用a3_*，控制约束profile统一为a3_high_side。
 
-一、每次抓取的共用步骤
-1. 只接收新到达、非 retained 的视觉 MQTT 消息。只处理“无遮挡正面”和“无遮挡背面”两个标签；其他标签在入队前忽略，继续等待合法标签。`position1` 的 X/Y 须位于 `workpieceRange.yaml` 配置范围内（含边界；当前 X 为 0.46～0.98 m、Y 为 -0.25～0.25 m），越界消息直接忽略，继续等待合法 MQTT；第一条和第二条均执行此检查。第一条消息根据 position1.Y 选臂：Y≥0 选左臂，Y<0 选右臂。同一次抓取的 position2 始终使用 position1 选定的手臂，即使 position2.Y 跨过零点。
+## 动作配置文件（当前入口）
+
+A1、普通A2和仅Y越界高倾角A3的动作量已集中到`ros2_ws/src/scene/config/`下的三个ROS参数文件，启动时实际加载；不再在`scene.launch.py`重复定义这些默认值或同名launch参数。
+
+| 文件 | 配置内容 |
+| --- | --- |
+| `A1.yaml` | A1夹爪开度、J4抬升、遮挡回退抬高、进给重试上限、选优；共用interval、范围内倾角分界、躯干准备及交接参数仅在此定义 |
+| `A2.yaml` | 普通A2的直径、起点外退/高度、八点各段位移、首段选优、动作前及回pre后夹爪开度 |
+| `A3.yaml` | 越界倾角分界、正面高侧内移量、背面直径、专用X分界、接近/下降高度、J7目标及夹爪开度 |
+
+当前普通A2：E在高侧水平外1cm、低于高侧1.5cm；先到E上10cm→下降到E→拨8cm→上10cm→前4cm→下8cm→回6cm→上10cm。越界A3：到目标上3cm→下降到目标→仅J7到0；A1默认夹爪27mm、抓后J4增加0.25rad。所有距离用m，关节角用rad，倾角用度，等待用秒；每个配置项旁有中文用途说明。A2/A3的直径、动作及J6幅值独立配置；躯干平移距离仍共用A1.yaml。
+
+修改YAML并重新启动scene后生效；使用安装目录启动时先构建/部署以更新配置。原`interval:=...`、`grasp_tilt_threshold_deg:=...`、`a2_*:=...`、`body_x_*:=...`等已迁移动作参数的launch覆盖方式已移除；要临时换一套配置，使用`a1_config_file:=/绝对路径/A1.yaml`、`a2_config_file:=/绝对路径/A2.yaml`、`a3_config_file:=/绝对路径/A3.yaml`。同一参数只定义一次；文件缺失、为空、格式不符或三个文件间参数重复时拒绝启动。
+
+启动方式仍为`run_all_first.sh`/`run_all_second.sh`，独立启动仍用`ros2 launch scene scene.launch.py`。launch保留配置文件路径、MQTT/HTTP、dry_run、状态发布、工具标定等通用入口。动作顺序和PTP/直线模式仍由状态机定义；pre/body_photo/outside预设关节角仍在arm_positions.json，矩形范围仍在workpieceRange.yaml。硬件关节/速度/加速度保护和既有肘部/尖端Y安全检查没有改成可关闭开关，仍按原逻辑执行；YAML不代表完整护栏碰撞模型。
+
+抓取流程2.0（2026-12-09，按当前代码整理）
+
+原始MQTT日志与越界倾角参数（2026-12-10，本地修改尚未部署）
+scene收到已订阅的抓取/放置话题时，在retain、标签、忙状态和拍照门控过滤前记录INFO mqtt_target_received。字段包含received_unix_ns（接收时Unix纳秒）、topic、retain、qos、scene_state及payload（原始UTF-8字符串，保留全部position1/position2/orientation数值、空白及格式）。以单行JSON转义换行/引号；非UTF-8字节记payload=null、payload_base64供精确恢复。记录收到不代表入队/执行，原有retained拒绝和门控不变；ROS日志按原配置保存。
+A3.yaml参数outside_grasp_tilt_threshold_deg，当前40.0°、有效范围(0,90]。仅Y越界且X范围内时，α≤该参数并满足原始+Z投影方位角条件才走特殊A1；无遮挡正/背面α>该参数走高倾角A2，等于归低倾角侧。A1方位角区间仍为负Y[182,358]、正Y[2,178]，不满足的低倾角目标保持原忽略规则；遮挡越界行为不扩展。范围内分流仍用grasp_tilt_threshold_deg，不受此参数影响。outside_y_a1_routed/outside_y_a3_routed日志增加tilt_threshold_deg，以便确认运行值。
+修改A3.yaml中的outside_grasp_tilt_threshold_deg后需更新安装配置并重新启动。
+
+
+仅Y越界高倾角正/背面：预备位→目标上方3cm→下降到目标→J7归零→复拍（2026-12-10，尚未部署）
+触发仍为原始position2.X范围内含边界、Y严格越界、标签“无遮挡正面”或“无遮挡背面”、较小倾角α>45°，无方位角条件。保留原A2选臂、第二件Y超限发no等待/背面首件合法目标后交接及躯干准备；范围内普通A2继续原八段拨动，本分支不执行八段拨动。
+仅该越界高倾角分支的躯干X使用原始position2.X：0.70≤X≤0.84m前移0.10m，X>0.84m前移0.25m；两项独立阈值为a3_body_x_mid_threshold_m=0.70、a3_body_x_forward_threshold_m=0.84。距离仍复用body_x_mid_forward_m/body_x_forward_m；X≤原后移阈值（默认0.53m）后移0.20m、其余低于0.70m不前移。普通范围内A2及所有A1仍使用原body_x_*分界（launch大前移为X≥0.82m），不受新阈值影响。
+躯干准备完成后，按最终操作臂到arm_positions.json的outside_grasp_left_high_inclination或outside_grasp_right_high_inclination，等待completed，每条新目标一次。沿用夹爪0mm到位准备；读取本臂新鲜实际法兰反馈，使用实际姿态和tool_tip_offset_z_m计算工具尖端当前坐标及平移量，正面使用162mm大圆真实高侧H，最终目标T从H水平朝低侧/圆心内移1cm（a3_high_side_inset_m默认0.010m）；背面新增使用80mm小圆筒端面真实高侧H，T=H，不水平内移，直径参数a3_back_diameter_m默认0.080m。背面按用户确认直接将原始position2视为小圆筒端面圆心，原始orientation定义端面平面，不添加65mm高度或其他轴向补偿。两种目标均保持对应真实H.Z。保持实际反馈姿态先直线到T正上方3cm；完成后相同XY及首段锁定姿态直线下降3cm到T。不再水平外退1cm，也不再使用圆心Z+2cm/5cm；不搜索/旋转工具姿态。H的XYZ均由原始MQTT position2和orientation计算：令朝上法线n=R(q)×Z（若nz<0则翻转），h=sqrt(nx²+ny²)、r=直径/2（正面默认0.081m，背面小圆筒默认0.040m），H=(position2.x−r×nz×nx/h,position2.y−r×nz×ny/h,position2.z+r×h)。水平工件无唯一高侧则拒绝，竖直平面最高点可计算。
+两段直线均成功后读取新鲜实际七轴反馈，前六轴保持反馈值，仅J7设0rad；通过受限String话题/gento_control/{left|right}/target_joints_elbow发送全七轴目标。J7整个插值轨迹含起点也必须通过肘部/尖端检查；只有J7完成后才操作臂pre→夹爪0mm到位→躯干直线body_photo→向waitingforphoto发送grasp复拍。无附着、无计数，保留首/第二件等待及其他臂已有工件。
+安全边界使用各自真实边沿H.y（正面大圆、背面小圆筒），不能用正面内移后T.y替代；目标不使用普通A2的a2_push_outside_m或a2_push_distance_m。左肘Y<H_y−0.03m、尖端Y≤H_y+0.02m；右肘Y>H_y+0.03m、尖端Y≥H_y−0.02m。两段直线均走target_pose_elbow，逆解筛选及全轨迹检查；J7走target_joints_elbow、全轨迹检查后才上传。两者携带原始position2_y_m、实际tool_tip_offset_z_m和y_constraint={mode:a3_high_side,high_side_y_m:H_y}，不回退普通无约束话题。预备位、pre、躯干/交接沿用原关节/躯干控制。
+缺少新鲜位姿/关节反馈、缺预设/订阅者时拒绝继续；固定姿态首段或下降段在尚未执行时因无合法逆解（含关节限位）被rejected，操作臂先回pre，完成后躯干直线回body_photo，恢复原首/第二件等待阶段；不继续下降/J7；恢复完成向waitingforphoto发送非retained纯文本no并开放MQTT收件门控，继续等待合法目标，持件及计数保留。预备位/J7拒绝、其他拒绝、fault/stopped或已开始运动后失败仍停止；恢复步骤失败不继续，不更换姿态重试。dry_run仅展示尖端目标、预设和反馈姿态依赖，不伪造预备位到位后的法兰姿态。两项Y限制不是全臂/护栏碰撞模型，仍可能拒绝或发生其他部位碰撞，未实机验证。
+
+
+早期A3正面侧移方案已删除。当前A3专指仅Y越界高倾角正/背面的两段直线、J7及复拍流程。
+
+
+工件范围改用position2（已部署到tianji，2026-12-09）
+workpieceRange.yaml仅检查原始MQTT position2.x和position2.y，边界包含；不再检查position1来决定范围内/越界。position2缺失或全零占位时，启用范围配置的抓取消息拒绝执行，不回退到position1。
+范围内A1/A2、越界no以及特殊“仅Y越界且X范围内”的A1例外均使用position2做范围判断；例外的正/负Y及方位角区间对应position2.Y。较小倾角与原始+Z投影角计算不变。
+本次只改变范围分类：A1首次选臂及第二件Y范围判断仍使用position1.Y，A2首次选臂及第二件Y范围判断仍使用position2.Y；A1躯干X平移仍用position1.X，A2仍用position2.X。
+特殊A1仍按最终操作臂选择outside_grasp_left/right预备位，并使用原始position2.y计算肘部3cm与尖端position2.y边界；预备位、完整附着变换及候选评分逻辑不变。本次已于2026-12-09部署到tianji，未启动机器人、未实机验证。
+
+
+完整相对变换跟踪（已部署到tianji，2026-12-09）
+首次A1无遮挡夹取到27mm或电流保持完成后，读取新鲜实际法兰反馈，同时使用本条原始MQTT position2位置和orientation建立工件坐标系；原始工件姿态不被所选工具绕Z角覆盖。
+内部保存T_F_W=inverse(T_B_F_grasp)×T_B_W_MQTT；后续按T_B_W_now=T_B_F_now×T_F_W发布工件位置及姿态。F为法兰、W为工件、B为body_base。
+这与工具尖端参考的T_G_W=inverse(T_B_G_grasp)×T_B_W_MQTT、T_B_W_now=T_B_G_now×T_G_W完全等价；T_B_G由实际法兰反馈和当时配置的工具变换得到。内存审计记录同时保留MQTT工件位姿、实际法兰/工具位姿及两种完整相对变换。
+新抓取记录不再只用固定工具偏移和负绕Z角；缺少/无效原始position2位姿或无新鲜反馈时拒绝建立附着，不虚构简化记录。两臂各自持件记录独立，第二件不覆盖第一件。
+交接时先从原持有臂当前反馈和完整相对变换求工件位姿，再用接收臂实际反馈计算新的完整T_F_W；保留计算出的局部X/Y和相对姿态，接收臂局部Z使用标定深度tool_tip_offset_z_m（当前0.20m），避免将交接间隙带入放置高度；原始完整测量变换另存审计记录。背面转正面的局部X轴180°坐标系修正规则保留，工件原点不变、没有额外翻转运动。
+放置反算T_B_F_goal=T_B_W_goal×inverse(T_F_W)，使用记录的相对姿态和XYZ偏移（交接记录的局部Z已按接收臂标定深度修正）；不再次叠加标称工具长度。tool_tip_offset_z_m仍用于抓取目标换算、工具尖端安全检查及工具参考审计。
+工件位姿由法兰反馈和固定相对变换推算；前提为MQTT代表夹取瞬间工件位姿、夹持后无滑动/转动。记录在当前进程内及节点日志（workpiece_attachment_geometry/workpiece_transfer_geometry），重启后需重新建立持件记录；旧内部None记录仍可兼容读取，但新自动夹取不产生此类记录。
+2026-12-09高度回归修正：恢复交接接收臂局部Z标定，首次抓取完整变换不变。此次修正尚未部署，未做实机验证。
+
+
+A1接近阶段多候选评分（已部署到tianji，2026-12-09）
+新增a1_rank_candidates参数，默认true；同时allow_tool_z_rotation=true时，A1首次前往position1（含允许的下降失败后重新接近）在下发前比较最多24个15°间隔的局部Z候选。
+所有候选保持尖端位置和局部+Z方向不变。每个候选由driver做终点逆解，再由control生成完整PTP接近轨迹；先经过关节限位、速度/加速度及已启用的肘部/尖端约束检查，合格才评分，越限方案不会因分数较低而执行。
+分数越小越优：score=D+0.5L+0.5C。D为终点相对当前关节角变化除以各轴活动范围后的七轴平均值；L为整段轨迹各轴(1−2×归一化最近限位距离)²的平均值；C为已启用肘部/尖端Y边界的轨迹平均0.05/(0.05+安全余量m)。普通A1未启用Y边界时C=0，不额外设置固定边界。并列优先绝对绕Z角更小的方案。
+最多比较24个候选；45秒为候选间检查的搜索预算，不中断正在执行的只读逆解RPC。已有可行方案时可在预算耗尽后选取已比较的最优方案，并记录搜索未完成；没有可行方案则拒绝。取消/断连不作为普通候选失败继续搜索。
+只上传选中的一条接近轨迹，status回传a1_choice（所选绕Z角、body_base目标四元数及评分）。scene核对候选后锁定成功姿态，供position2、回退、工具绕Z记录及原有工件姿态换算使用；缺少或无效选择结果时不推进流程。
+本次比较的是position1的接近轨迹，不是整次抓取、交接或环境障碍物的全局碰撞规划；position2仍锁定成功姿态，保留既有规划拒绝后回position1换角度重试规则。普通A2仅对首段使用独立的累计关节变化选优，恢复/手动预设不启用此评分。
+a1_rank_candidates=false恢复顺序尝试；allow_tool_z_rotation=false保持原始单一姿态。dry_run仍只预览，不调用SDK评分。当前改动已部署到tianji（2026-12-09）、未启动机器人、未做实机验证。
+
+
+入口与分类
+整机启动后，start启用自动循环并请求车辆到S6；到站后自动grasp，已在S6可直接grasp。
+grasp_require_s6_ready默认false，跳过/ready到站检查；设true才异步确认ready=true且currentStation=S6。
+通过原有空闲、无工件及控制检查后，双夹爪0mm到位→双臂pre→躯干body_photo→waitingforphoto发送非retained文本grasp→等待视觉目标。
+默认运行值以scene.launch.py及workpieceRange.yaml为准，启动参数可覆盖。
+
+分类按顺序：
+1. 仅Y越界且满足下述α/θ条件：带肘部约束A1。
+2. 范围内遮挡正背面：A1释放复拍；范围内无遮挡正背面α<25°走A1，α≥25°走普通A2。
+3. 仅Y越界、X范围内、无遮挡正面/背面且α>45°走新增高侧Y受限A2；其余不满足A1/A2例外的越界四类标签忽略并向waitingforphoto发送no，不发送grasp、不运动，保留原等待阶段及持件计数。
+25°为当前grasp_tilt_threshold_deg；范围当前X=[0.46,0.94]m、Y=[−0.25,+0.25]m，含边界。
+α是局部Z与body_base Z较小夹角，0°～90°；θ是原始局部+Z在XOY的投影方位角，两者不要混用。
+
+仅Y越界A1（优先判断）
+使用原始position2：X在workpieceRange.yaml范围内（含边界），Y严格越出对应边界，较小倾角α≤45°。
+θ为原始工件局部+Z在body_base的XOY投影方位角：θ=atan2(ny,nx) mod 360°，+X=0°，朝+Y逆时针增加；不翻转朝下的法线。
+负Y且Y<y_min：θ≥178°或θ≤2°（镜像正Y配置）；正Y且Y>y_max：θ≥358°或θ≤182°（A1.yaml当前配置−2°～182°）。角度边界包含，投影退化时不启用。
+四类正背面/遮挡标签均适用。首次按position1.Y同侧选臂，保留第二件可操作臂/Y超限发no等待、背面先交接及遮挡释放复拍规则。
+仅此分支的接近、进给和抓取/遮挡回退限制第4关节旋转中心：左肘Y≤position2.y−0.03m，右肘Y≥position2.y+0.03m，坐标系body_base。
+动态边界始终取本条原始MQTT的position2.y（body_base，单位m），接近、进给、重试及回退共用；不取position1、法兰补偿目标或回退点的Y。该分支缺少有效非全零position2时拒绝执行，不再使用固定28cm兜底。
+新增工具尖端Y约束：沿用特殊仅Y越界A1的接近、进给、旋转重试和抓取/遮挡回退，同一条目标同时满足肘部与尖端限制。
+尖端左臂Y≤原始position2.y，右臂Y≥原始position2.y；原肘部左Y≤position2.y−0.03m、右Y≥position2.y+0.03m保持不变。
+尖端位置由逆解关节角正解到法兰，再沿法兰局部Z使用本条scene配置tool_tip_offset_z_m换算，转换到body_base。不能用法兰中心或世界Z偏移替代；不得缺省工具偏移而绕过检查。
+每个逆解候选及下发前整段轨迹（含起点）都检查两种限制；任何一项越限则换候选或拒绝，不上传越限轨迹。正常抓取尖端终点position2.y即为允许包含的尖端边界。
+原pre、同侧outside_grasp关节预备位、躯干、交接、home及其他分支的适用范围不变。当前工具尖端2cm修改仅完成本地验证，已部署到tianji（2026-12-09）、未实机验证。
+当前暂定Y向间距为3cm：这是第4关节旋转中心相对本条工件position2.y的坐标约束，不是电机外壳到边框的实测净距。后续按实测需要调整；本次仍使用0.03m。例：左臂position2.y=+0.35m时肘部Y≤+0.32m；右臂position2.y=−0.35m时肘部Y≥−0.32m。
+逆解过滤越限候选并搜索其他解；下发前检查整段轨迹（含起点），越限即拒绝，不上传轨迹。模型或参数读取失败不降级为无约束运动。
+专用话题：/gento_control/{left,right}/target_pose_elbow及target_pose_ptp_elbow。pre、躯干、交接及home沿用原流程，不附加此限制。
+新增越界预备位：沿用当前pre及躯干准备，按最终操作臂到同侧outside_grasp_right（右）或outside_grasp_left（左）；首次A1选臂仍按position1.Y（关节角来自arm_positions.json，单位rad）。
+等待该关节任务completed后才允许前往position1；同一目标的旋转重试、position2和回退不重复发送预备位。每条新接受的越界A1目标重新执行一次。
+该预备位使用现有关节轨迹控制；后续接近/进给/回退继续使用原肘部约束话题。预设缺失或无关节订阅者时在躯干准备前拒绝，预备位rejected/fault/stopped或超时不进入抓取；dry_run只预览。
+
+普通A2：范围内高侧向低侧往返拨动
+适用范围内无遮挡正面/背面且α≥grasp_tilt_threshold_deg；当前launch默认25°。
+position2为直径162mm工件圆心。原始局部Z翻转为朝上法线n后，令h=sqrt(nx²+ny²)、高侧水平单位方向d=−(nx,ny)/h。
+起点S.XY=position2.XY+d×(0.081×nz+0.010)m，S.Z=position2.Z+0.081×h−a3_high_side_drop_m（默认0.015m）（真实高侧边沿沿body_base Z下降15mm，可通过a3_high_side_drop_m配置）；高到低方向u=−d。水平或竖直等无法确定高侧的退化姿态拒绝。
+夹爪先闭合到0mm并等到位。按下列八目标执行，位移均在body_base下，相对前一目标：
+1. PTP到S上方100mm悬停。
+2. 直线下降100mm到S。
+3. 沿u前拨80mm，PTP；由a2_push_distance_m配置，当前0.080m。
+4. Z上升100mm，PTP。
+5. 沿u前移40mm，PTP。
+6. Z下降80mm，PTP。
+7. 沿−u回拨60mm，PTP。
+8. 保持XY，Z上升100mm，PTP。
+最后目标相对S：沿u净前移60mm、Z净上升120mm。悬停Z=真实高侧边沿Z+85mm；末点Z=真实高侧边沿Z+105mm。
+初始工具姿态保留MQTT局部X的水平投影朝向，工具+Z朝body_base−Z；局部X投影退化时使用局部Y。首段可按allow_tool_z_rotation搜索，后续锁定选定目标姿态。
+PTP仅约束目标，不保证中间路径直线、同高或姿态恒定；所有工件尖端目标均保留工具到法兰补偿。
+八目标完成后：操作臂pre→夹爪0mm到位→躯干直线body_photo→waitingforphoto发送grasp复拍。
+不附着、不计数，不增加J4，保留另一臂工件和首/第二件等待阶段。
+准备：仅当position2.Y在body_j6_y_min/max范围内（默认±0.10m，含边界），J6左−0.5/右+0.5rad；其他五轴保持反馈。
+躯干X按原始position2.X，复用body_x_*：X≤0.53m后移0.20m，0.70≤X<0.82m前移0.10m，X≥0.82m前移0.25m，其余不平移。
+
+A1遮挡：27mm到位或电流保持后，不附着、不计数，直线回position1.X/Y且Z提高60mm→夹爪0mm释放→操作臂pre→body_photo→grasp复拍。
+以下正常附着、正背面交接与成功计数均指无遮挡A1；A2及遮挡释放保持原等待阶段。
+
+一、A1 每次抓取的共用步骤
+1. 接收新到达、非retained且处于拍照等待阶段的目标，按上文分类优先级处理。仅Y越界例外优先于普通25°及越界75°规则；A1首次按position1.Y同侧选臂，A2按position2.Y选臂，保留第二件可操作臂及跳过规则。
 2. 第一次抓取前，若 `body_j6_y_min_m`≤position1.Y≤`body_j6_y_max_m`（默认 -10～+10 cm），直接发送躯干六轴关节角，保持躯干前5轴关节角不动，只把 J6 设为绝对目标角：左臂抓取时 J6=-0.5 rad，右臂抓取时 J6=+0.5 rad（幅值由 `body_j6_small_turn_rad` 配置，默认 0.5 rad）。缺少新鲜躯干关节反馈时不发送转腰命令。第二次抓取的 J6 规则见第二、三节。
-3. 每次抓取都按 position1.X 判断腰部末端的 X 平移：X≤`body_x_backward_threshold_m`（默认 53 cm），从当前位姿沿 body_base 的 X 轴后移，默认 20 cm；X≥`body_x_forward_threshold_m`（scene launch 默认 84 cm），前移，默认 25 cm；`body_x_mid_forward_threshold_m`（默认 70 cm）≤X<前移分界时（无论 position1.Y 为何值），前移 `body_x_mid_forward_m`（默认 10 cm）；其他 X 不平移。如果本次还需要转 J6，先完成转腰，再平移 X。有效的 position2.z≤50 cm 且 Z 下降参数大于 0 时，再根据最新躯干位姿沿 body_base 的 Z 轴下降配置距离，等待完成后抓取臂才去 position1；当前默认下降 0 cm。position2 缺失或为全零占位时不执行下降。这三个距离分别由 `body_x_backward_m`、`body_x_forward_m`、`body_z_lower_m` 配置；X 分界由上述两个 threshold 参数配置，第一次转腰 Y 上下界由上述两个 `body_j6_y_*` 参数配置；随整机启动时仍使用同名参数，设为 0 可关闭对应平移。躯干 X、Z 使用直线位姿目标，控制拒绝时停止。
-4. 抓取臂以视觉目标到 position1。若运动尚未开始，逆解或关节限位被拒绝时，会依次尝试绕工具局部 Z 轴旋转的候选姿态；全部失败则停止。成功后记录旋转角和姿态矩阵。
+3. A1用position1.X，普通A2用position2.X，共用body_x_*参数判断腰部末端的X平移：X≤`body_x_backward_threshold_m`（默认 53 cm），从当前位姿沿 body_base 的 X 轴后移，默认 20 cm；X≥`body_x_forward_threshold_m`（scene launch 默认 82 cm），前移，默认 25 cm；`body_x_mid_forward_threshold_m`（默认 70 cm）≤X<前移分界时（无论 position1.Y 为何值），前移 `body_x_mid_forward_m`（默认 10 cm）；其他 X 不平移。如果本次还需要转 J6，先完成转腰，再平移 X。有效的 position2.z≤50 cm 且 Z 下降参数大于 0 时，再根据最新躯干位姿沿 body_base 的 Z 轴下降配置距离，等待完成后抓取臂才去 position1；当前默认下降 0 cm。position2 缺失或为全零占位时不执行下降。这三个距离分别由 `body_x_backward_m`、`body_x_forward_m`、`body_z_lower_m` 配置；X 分界由上述两个 threshold 参数配置，第一次转腰 Y 上下界由上述两个 `body_j6_y_*` 参数配置；随整机启动时仍使用同名参数，设为 0 可关闭对应平移。躯干 X、Z 使用直线位姿目标，控制拒绝时停止。
+4. 抓取臂以视觉目标到 position1。若运动尚未开始，逆解或关节限位被拒绝时，会依次尝试绕工具局部 Z 轴旋转的候选姿态；全部失败则操作臂回pre、躯干回body_photo，完成后发送no并继续等待合法MQTT目标。成功后记录旋转角和姿态矩阵。
 5. position1 完成后等待配置的 interval，再保持相同法兰姿态，沿直线到视觉给出的 position2。若下降段尚未运动就因逆解或关节限位被拒绝，先在 position1 换一个工具局部 Z 角度，再重新规划下降，最多追加 4 次尝试；运动已经开始后被拒绝或尝试耗尽时停止。
 6. position2 完成后，直接让抓取侧夹爪张开到 27 mm；夹爪须已由启动流程使能，未使能或故障反馈会停止抓取。到位，或满足电流限制保持条件后，程序自动附着工件，无需人工调用 /scene/attach_workpiece。
    附着时按视觉标签记录抓取臂工件面向（正面/反面），并在 /scene/status 的 workpieces 字段输出左右臂状态。
@@ -15,35 +134,35 @@ position2 缺失或为全零占位时，程序不会发送 position2，也不会
 
 二、第一条目标为“无遮挡正面”
 1. 第一次抓取后退回 position1，然后将躯干 J4 从当前反馈角增加 0.25 rad，再等待完成后双臂同步到 pre；无论本次是否转过 J6 或平移过腰部 X，都必须恢复到 body_photo。确认到达 `body_photo` 后，向 MQTT `waitingforphoto` 再发送一次非 retained 文本 `grasp`，然后等待第二条 MQTT。
-2. 第二次固定使用与第一次相反的手臂：第一次左臂，第二次右臂；第一次右臂，第二次左臂。第二条 position1.Y 不改变选臂。第二条标签无论为正面或背面，只要 Y 在允许范围内都执行第二次抓取，不进行交接；超范围则跳过第二件抓取并直接进入收尾。
-3. 第二次由右臂抓取时，按第二条 position1.Y 执行以下一项：
-   - Y≥5 cm：跳过第二件抓取，不再等待 MQTT；躯干六轴回零、双臂同步回 home、夹爪保持当前开度，收尾完成后 `/scene/status` 发布 `state=scrap_success`、`completed_grasps=1`。
+2. 第二次固定使用与第一次相反的手臂：第一次左臂，第二次右臂；第一次右臂，第二次左臂。第二条 position1.Y 不改变选臂。第二条标签无论为正面或背面，只要 Y 在允许范围内都执行第二次抓取，不进行交接；超范围则向waitingforphoto发送非retained纯文本no，保留首件和等待状态，继续接收合法目标。
+3. 第二次由右臂抓取时，按第二条Y（A1用position1.Y，A2/A3用position2.Y）执行以下一项：
+   - Y≥5 cm：向waitingforphoto发送非retained纯文本no；不运动、不收尾，保留首件并继续等待合法MQTT。
    - -10 cm≤Y<5：保持躯干前五轴当前角度，将 J6 送到 +0.5 rad。
    - Y<-10 cm：不转 J6，右臂直接进入抓取步骤。
-4. 第二次由左臂抓取时，按第二条 position1.Y 执行以下一项：
-   - Y<-5 cm：跳过第二件抓取，不再等待 MQTT；躯干六轴回零、双臂同步回 home、夹爪保持当前开度，收尾完成后 `/scene/status` 发布 `state=scrap_success`、`completed_grasps=1`。
+4. 第二次由左臂抓取时，按第二条Y（A1用position1.Y，A2/A3用position2.Y）执行以下一项：
+   - Y<-5 cm：向waitingforphoto发送非retained纯文本no；不运动、不收尾，保留首件并继续等待合法MQTT。
    - -5≤Y≤10 cm：保持躯干前五轴当前角度，将 J6 送到 -0.5 rad。
    - Y>10 cm：不转 J6，左臂直接进入抓取步骤。
 5. 按第一节的 X、Z 规则移动腰部，再抓取第二件并退回 position1。等待完成后将躯干 J4 从当前反馈角增加 0.25 rad，再等待完成后双臂同步到 pre；若本次转过 J6、平移过腰部 X 或下降过腰部 Z，再恢复 body_photo。随后躯干六轴回零，双臂同步到 home，夹爪保持当前开度，最后在 /scene/status 发布 state=scrap_success、completed_grasps=2。
 
 三、第一条目标为“无遮挡背面”
 1. 第一次抓取后退回 position1，等待完成后将躯干 J4 从当前反馈角增加 0.25 rad，再等待完成后第一次抓取臂单独回 pre；无论本次是否转过 J6 或平移过腰部 X，都必须恢复到 body_photo。确认到达 `body_photo` 后，向 MQTT `waitingforphoto` 再发送一次非 retained 文本 `grasp`，然后等待并暂存第二条 MQTT。
-2. 收到第二条后，先将躯干送到 arm_positions.json 的 body_home，再交接第一件工件：
+2. 收到第二条后，先按原抓取臂检查第二件Y范围；超限发送no继续等待，不交接。合法时将躯干送到 arm_positions.json 的 body_home，再交接第一件工件：
    原夹爪确认闭合释放后，原臂工件状态清空，接收臂工件记为正面；/scene/status 的 workpieces 同步显示。
    - 第一次左臂抓取：左臂到 left_post_grasp_joints，右臂到 right_handover_joints；右臂沿 body_base +Y 靠近 6.5 cm。右夹爪张开到 27 mm 或满足电流限制保持条件后，左夹爪闭合到 0 mm；右臂退回交接预备关节角。第一件转到右臂。
    - 第一次右臂抓取：右臂到 right_post_grasp_joints，左臂到 left_handover_joints；左臂沿 body_base -Y 靠近 6.3 cm。左夹爪张开到 27 mm 或满足电流限制保持条件后，右夹爪闭合到 0 mm；左臂退回交接预备关节角。第一件转到左臂。
-3. 交接完成后，根据第二条 MQTT 的 position1.Y 判断抓取臂是否在允许范围。范围内才让双臂同步回 pre、躯干回 body_photo，然后抓第二件；第二次固定由第一次的抓取臂执行，无论第二条标签为正面还是背面，都不再交接。
-4. 第二次抓取的 J6 与第二节第 3、4 步相同。超范围时仍先完成首件交接，交接后双臂回pre；然后跳过躯干 body_photo，然后执行躯干六轴回零、双臂同步回 home、夹爪保持当前开度；收尾完成后 `/scene/status` 发布 `state=scrap_success`、`completed_grasps=1`。
+3. 交接前已确认第二件Y范围合法（A1用position1.Y，A2/A3用position2.Y）；交接完成后让双臂同步回 pre、躯干回 body_photo，然后抓第二件；第二次固定由第一次的抓取臂执行，无论第二条标签为正面还是背面，都不再交接。
+4. 第二次抓取的 J6 与第二节第 3、4 步相同。超范围时在交接前发送no并继续等待合法MQTT，不交接、不回home、不收尾。
 5. 按第一节的 X、Z 规则移动腰部，再抓取第二件并退回 position1。等待完成后将躯干 J4 从当前反馈角增加 0.25 rad，再等待完成后双臂同步到 pre；若本次转过 J6、平移过腰部 X 或下降过腰部 Z，再恢复 body_photo。随后躯干六轴回零，双臂同步到 home，夹爪保持当前开度，最后在 /scene/status 发布 state=scrap_success、completed_grasps=2。
 
 四、运行与异常
-交接关节角在 scene.launch.py 中配置，单位为弧度。第二次小角度转腰沿用 `body_j6_y_min_m` 和 `body_j6_y_max_m` 作为外边界，内部 ±5 cm 分界不变。J6 小角度幅值由 `body_j6_small_turn_rad` 配置（默认 0.5 rad），是绝对关节角目标，左臂取负、右臂取正；第一次和第二次的小角度分支都只改 J6，保留其他五轴的最新反馈角。超范围第二条目标进入收尾，不再等待 MQTT；背面首件先交接再收尾。该分支完成后 `/scene/status` 为 `state=scrap_success`、`completed_grasps=1`，不表示第二件已抓取。每段运动都等待控制节点的完成反馈；双臂 pre、home 同步执行，交接及夹爪动作按顺序执行。控制拒绝、故障、反馈无效或超时会停止后续步骤，并在 /scene/status 发布 state=failed 及 reason。流程未全部完成时 state=running；两次抓取完成，或第二次按超范围规则跳过且收尾完成，均发布 scrap_success；实际完成件数由 completed_grasps 区分。夹爪电流限制保持只表示达到程序继续条件，不保证工件已经夹牢。
+交接关节角在 scene.launch.py 中配置，单位为弧度。第二次小角度转腰沿用 `body_j6_y_min_m` 和 `body_j6_y_max_m` 作为外边界，内部 ±5 cm 分界不变。J6 小角度幅值由 `body_j6_small_turn_rad` 配置（默认 0.5 rad），是绝对关节角目标，左臂取负、右臂取正；第一次和第二次的小角度分支都只改 J6，保留其他五轴的最新反馈角。第二件Y超范围发送no继续等待；背面首件在交接前过滤，持件与计数不变。每段运动都等待控制节点的完成反馈；双臂 pre、home 同步执行，交接及夹爪动作按顺序执行。控制拒绝、故障、反馈无效或超时会停止后续步骤，并在 /scene/status 发布 state=failed 及 reason。流程未全部完成时 state=running；两次抓取及收尾完成后发布 scrap_success；实际完成件数由 completed_grasps 区分。夹爪电流限制保持只表示达到程序继续条件，不保证工件已经夹牢。
 `/scene/status` 默认以 2 Hz 持续发布，也在状态变化时立即发布；`workpieces.left/right` 为 `front`、`back` 或 `null`。最终回 home 不闭合夹爪、不清除工件记录，因此后续 `/scene/start place` 可继续使用这些记录。具体运动步骤写在 scene 节点日志，状态话题不发布步骤字段。
 
 五、放置流程（`/scene/start` 的 `place` 命令）
 1. scene 空闲、有已跟踪工件时开始。坑位从 1 到 8 依次使用；同一 scene 进程内放完一件才推进一号，重启后从 1 号重新开始。优先放正面工件，左右都是正面时先左臂。小车 HTTP 站点同列右臂为 S1～S4，左臂为 S2～S5；5～8 号坑复用下一排的同列停车规则。HTTP 确认到站后躯干到 `body_place_photo`，向 MQTT `waitingforphoto` 发布 `place`，然后等待新到达且非 retained 的 `vs/workpiece/place_pose` MQTT。
 2. 放置 MQTT 与抓取视觉消息使用相同的 `position1` 和 `orientation` 字段，表示 `body_base` 下工件最终位置与 xyzw 姿态。按当前坑位所在行和放置臂选择躯干位姿：1～4 号坑使用 `row1_body_place_left/right`，5～8 号坑使用 `row2_body_place_left/right`；左右后缀由当前放置臂决定，不按 MQTT 的 Y 值分行。选中的单臂到 `workpiece_place_left` 或 `workpiece_place_right` 关节预设。结合工件到法兰的固定变换，将视觉 orientation 换算为完整法兰姿态，通过 target_pose_ptp 调姿，终点保持工件原点位置不变；逆解决定各轴，控制拒绝时停止。
-3. 放置臂保持最新法兰姿态，经 `/gento_control/{side}/target_pose` 到目标上方 5 cm；等待 `interval`，再直线到最终目标。夹具尖端到法兰的局部 Z 偏移使用 `tool_tip_offset_z_m` 换算。夹爪闭合到 0 mm并等待反馈，工件状态清空；手臂沿直线回预放置点，再到该臂 `pre`。
+3. 放置臂保持最新法兰姿态，经 `/gento_control/{side}/target_pose` 到目标上方 5 cm；等待 `interval`，再直线到最终目标。法兰位置使用本侧完整附着XYZ偏移换算。夹爪闭合到 0 mm并等待反馈，工件状态清空；手臂沿直线回预放置点，再到该臂 `pre`。
 4. 若另一手有正面工件，重新按下一坑位发送停车位并重复 1～3。若只剩背面工件，则躯干先到 `body_home`，按原有左右臂交接几何将背面件交给空手，接收臂工件状态改为正面，双臂同步回 `pre`，然后重复 1～3。无剩余工件时，躯干回 `body_home`，双臂同步回 `home`，`/scene/status.state=place_success`。控制拒绝、反馈缺失、夹爪故障或超时会停止并发布 `failed`；完成状态只表示程序步骤完成，不证明实物放置成功。
 
 背面工件交接时，在计算接收臂法兰到工件的固定变换前，将原持有臂推算的工件姿态绕工件自身局部 X 轴旋转 180°：`q_front = q_back × (1, 0, 0, 0)`（xyzw）。工件原点位置保持不变；这是正面坐标系的姿态修正，不额外发送机械臂翻转动作。接收后按该正面姿态及接收臂反馈持续跟踪，抓取交接与放置交接共用此规则。
@@ -55,7 +174,7 @@ position2 缺失或为全零占位时，程序不会发送 position2，也不会
 小车 HTTP 联动（以《小车与机械臂HTTP接口协议_v1.0.pdf》为准）：
 - 默认服务 `http://6.6.7.6:8092`，参数 `car_http_base_url`、`car_http_timeout_s`（默认 20 秒）。不再发布 `/scene/carPosition`，不再使用 `/parking_completed` 或 ROS 停车位的 1 Hz 重发。
 - 抓取成功收尾（含第二件跳过）后，立即按下一坑位和持有臂选择 S1～S5 站点，无需先发 place。先 GET /ready，确认 ready=true 且 stations 支持目标站点，再 POST /goto，JSON 为 `{requestId, station, armSafe:true}`。按用户确认，当前步骤完成、停止后的姿态直接作为 armSafe，不额外回行车预设。
-- accepted 后每 0.5 秒 GET /status?requestId=...；小车行驶/对位/暂停及通信异常期间，scene 阻止后续机械臂动作。只有匹配当前 requestId 和 station 的 arrived 才能继续。抓取后行车期间收到 /scene/start place 时记住该请求，等 arrived 后才启动放置动作；未发 place 时，到站后保持空闲等命令。
+- accepted 后每 0.5 秒 GET /status?requestId=...；小车行驶/对位/暂停及通信异常期间，scene 阻止后续机械臂动作。只有匹配当前 requestId 和 station 的 arrived 才能继续。抓取后行车期间收到 /scene/start place 时记住该请求，等 arrived 后才启动放置动作；自动循环中无需发送 place，到站后自动启动放置；单独手动grasp流程仍可发送place。
 - 第一件先确认 HTTP arrived，再到 body_place_photo、发送 MQTT waitingforphoto=place。放完一件回 pre 后：另一件正面先到 body_place_photo，再请求下一站并等 arrived，然后发 MQTT place；另一件背面先 body_home 交接、接收臂退回、双臂 pre，再请求下一站并等 arrived，然后到 body_place_photo、发 MQTT place。
 - 坑位 1/5、2/6、3/7、4/8：右臂站点 S1、S2、S3、S4；左臂 S2、S3、S4、S5。新站点用新 requestId；同站点保留原请求并重新查询 /status，不重复发 /goto。例如双手正面放 1/2 号坑都在 S2，小车不换站。
 - /goto 超时或 busy：保留原 requestId 和站点，1 秒后重试，避免重复调度。/status 断线时继续等待查询，绝不当作已到站。unknown 时先重新查 /ready，通过后换新 requestId 请求目标站点。failed/canceled/rejected 或响应不匹配时暂停并报告 failed，保留当前放置队列。
@@ -63,3 +182,37 @@ position2 缺失或为全零占位时，程序不会发送 position2，也不会
 ```bash
 ros2 service call /scene/car_retry std_srvs/srv/Trigger '{}'
 ```
+
+六、逆解拒绝与异常
+A1和普通A2在尚未运动的规划拒绝、可用旋转候选耗尽后，操作臂pre→躯干直线body_photo；不增加J4，恢复完成向waitingforphoto发送非retained纯文本no并开放MQTT收件门控，继续等待合法目标，保留持件和计数。
+仅Y越界A1的候选仍受肘部约束，不会改用普通话题绕过限制。规划拒绝后的pre/body_photo恢复属于原有恢复流程，不附加肘部约束。
+运行故障、停止或反馈无效不触发上述规划恢复；任一恢复步骤失败即停止。
+
+七、拍照全部no
+仅已请求抓取拍照、处于idle/awaiting_second_target等待时，接收非retained的精确消息：
+{"label":"no","position1":"no","position2":"no","orientation":"no"}。
+四字段全部为字符串no才关闭本次拍照门控；部分no或运动期间消息不触发。持件时保留/启用循环，先放完，再回S6重新grasp拍照确认；合法目标继续抓取，空手再次全no才执行end并结束循环。坑位满或故障时仍按原保护停止。
+空手：完整end（body_home→双臂home→双夹爪0mm并等到位）。
+仅正面持件：body_home→双臂home→现有place流程，保持夹爪开度和持件记录。
+背面持件且接收臂空闲：双臂同步pre→body_home→交换→双臂同步pre→body_home→双臂home→place。
+交换或回姿态失败不进入放置；接收臂占用或交换配置不完整则拒绝，保留记录。
+
+2026-12-09部署状态：动态肘部边界及同侧outside_grasp预备位已部署到tianji，远端6个包构建成功，13项关键文件哈希核对一致。未启动机器人、未发送运动命令、未做实机验证。
+
+2026-12-09本次部署核对：工具尖端2cm约束、A1接近轨迹候选评分和完整工件相对变换均已同步到tianji，远端6包构建成功，安装模块只读验证通过。该次部署采用完整XYZ；后续高度回归修正恢复交接局部Z标定，修正尚未部署；未启动机器人、未发送运动命令、未做实机验证。
+
+2026-12-09范围分流部署核对：原始MQTT position2.x/y范围判断及x_max=0.94已部署tianji，远端6包构建成功，13项关键文件/安装模块核对通过。未启动机器人、未发送运动命令、未实机验证。
+
+A1候选选优计算提速（2026-12-10，本地修改尚未部署）
+仍比较最多24个局部Z候选，45秒候选间预算、评分公式、轨迹采样和所有硬约束保持。geometry_points将同一点的肘部/尖端正解合为一次chain；check_path对全部点使用同样的左/右方向、严格肘部或含边界规则检查，并可输出本候选临时几何样本；rank_candidates仅在该候选校验成功后把样本交给score_path复用，长度不匹配拒绝，不跨候选/任务缓存。最终选中路径下发前仍独立重新校验，不复用评分缓存；驱动边界检查保留。
+校验每32点检查取消，安全余量和关节限位评分不变；plan_info新增a1_search_elapsed_s记录实测搜索时间。没有改SDK调用序列、候选角间隔、速度/加速度或肘部/尖端阈值。本机模拟24候选×150点的几何校验/评分基准由约3.37s降至0.60s，候选与评分一致；不包含SDK逆解/通信，实机总体耗时待验证。
+
+
+普通A2首段选优：a2_rank_candidates默认true且allow_tool_z_rotation=true时，仅在第1段“到起点上方10cm悬停点”下发前，比较最多24个工具局部Z朝向对应的完整PTP接近轨迹。保留原逆解、关节限位及速度/加速度检查，按该段累计归一化关节变化量最小者优先，并列优先绝对绕Z角更小者；候选间搜索预算45秒。第2～8段不预规划参与评分，保持首段选定朝向，从实际反馈逐段求解，通过原安全检查即可执行。
+无可行首段时按原规则回pre/body_photo，完成后发送no并继续等待合法MQTT目标；首段成功不保证后七段均可解。控制接口复用target_pose_a1_ranked及a1_choice，rank_flow=A2区分普通A2，a2_rank_scope=approach_only；日志a2_candidate_selected记录选择。未新增肘部/尖端Y限制或护栏碰撞模型，越界高倾角分支不变；禁用a2_rank_candidates或allow_tool_z_rotation后沿用原流程。
+
+中央区域方位过滤：首件/第二件在运动及背面交接前，按实际抓取臂检查原始MQTT局部+Z的XY投影方位角（+X=0°、朝+Y逆时针）。A1取position1.Y，A2/A3取position2.Y；central_grasp_y_min_m < Y < central_grasp_y_max_m（默认−0.05～+0.05m，严格边界）且落在该臂central_grasp_{left,right}_heading_min/max_deg内时忽略（左默认[0,180]°、右[180,360]°，含端点，0=360）。参数统一在A1.yaml；XY投影为零时不触发。命中记录central_heading_ignored，向现有waitingforphoto话题发送非retained纯文本no，保留拍照许可、等待阶段及持件计数，继续等待合法目标，不进入交接或运动；发布失败沿用fault处理。
+
+自动循环：发送一次 `/scene/start` 的 `start` 后，S6 的匹配 arrived 自动调用原有 grasp 入口（保留 grasp_require_s6_ready 配置及 /ready 检查）；抓取收尾后到放置站自动调用 place，全部工件放置并完成躯干/双臂回位后自动再次 start 返回 S6。无需重复手动 grasp/place/start，也不通过 shell 再发布命令。完整抓取消息 {label: no, position1: no, position2: no, orientation: no} 在有效拍照等待时：仍持件则保留/启用循环，放完剩余工件并回位后返回S6重新grasp拍照确认，合法目标继续原抓取流程；空手收到全no才关闭循环并执行end。普通越界/方位过滤发送的 no 不结束循环。坑位继续累计，沿用8坑容量限制，满位停止并记录auto_cycle_capacity_reached；错误/导航失败沿用停止或人工重试，不自动重试运动。单独手动grasp/place通常不启用循环；持件收到全no时会启用放完返回S6确认流程。空闲时接受end关闭循环。
+
+放置位置补偿：config/place.yaml新增place_left_offset_x/y/z_m、place_right_offset_x/y/z_m（实际为六个独立参数），单位米，默认均0.0（0mm），支持正负值并要求有限且在[-1,1]m内。按最终实际放置臂，在body_base下对视觉position1逐轴加偏移，再换算法兰目标；orientation不变，悬停/下降/回退共用同一补偿目标，5cm高度差保持，不重复叠加。place_target_received记录raw_workpiece_position、position_offset_m及补偿后workpiece_position。scene.launch.py默认加载并校验该文件，可用place_config_file覆盖路径；修改后重启scene生效。

@@ -10,6 +10,11 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 
+def attachment_feedback_pose():
+    return SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(x=0.,y=0.,z=0.),
+        orientation=SimpleNamespace(x=0.,y=0.,z=0.,w=1.)))
+
+
 class FakeCarNavigation:
     """Protocol-level fake; arrival is explicitly released by the test."""
     def __init__(self, on_start=None):
@@ -218,7 +223,7 @@ def test_unsupported_mqtt_label_does_not_block_next_valid_target(monkeypatch, st
             'position1': {'x': .6, 'y': -.2, 'z': .4},
             'orientation': {'x': 0, 'y': 0, 'z': 0, 'w': 1},
         }).encode()
-    ignored = payload('有遮挡背面')
+    ignored = payload('有遮挡侧面')
     valid = payload('无遮挡正面')
     VisionTargets.on_message(scene, None, None, SimpleNamespace(retain=False, payload=ignored))
     assert scene.queue is None
@@ -262,7 +267,7 @@ def test_grasp_photo_publish_failure_stops_waiting(monkeypatch):
 
 
 @pytest.mark.parametrize('state', ['idle', 'awaiting_second_target'])
-def test_out_of_range_position1_is_ignored_until_valid_mqtt(monkeypatch, state):
+def test_out_of_range_position2_is_queued_for_tick_routing(monkeypatch, state):
     VisionTargets = import_scene_node(monkeypatch)
     from scene.workpiece_range import load_workpiece_range
     from pathlib import Path
@@ -288,9 +293,13 @@ def test_out_of_range_position1_is_ignored_until_valid_mqtt(monkeypatch, state):
         return payload
 
     for x, y in [(.459, 0), (.981, 0), (.7, -.271), (.7, .271)]:
-        send(x, y)
-        assert scene.queue is None
+        scene.queue = None
+        message = send(x, y)
+        assert scene.queue == message
     assert len(logs) == 4
+    assert all(line.startswith('mqtt_target_received: ') for line in logs)
+    assert json.loads(logs[-1].split(': ',1)[1])['payload'].encode() == message
+    scene.queue = None
     valid = send(.46, bounds['y_max'])
     assert scene.queue == valid
 
@@ -303,7 +312,7 @@ def test_dry_run_uses_body_base_object_targets_without_body_feedback(monkeypatch
         'label': '无遮挡背面',
         'position1': {'x': .1, 'y': .2, 'z': .3},
         'position2': {'x': .2, 'y': .3, 'z': .4},
-        'orientation': {'x': 0, 'y': math.sqrt(.5), 'z': 0, 'w': math.sqrt(.5)},
+        'orientation': {'x': 0, 'y': .5, 'z': 0, 'w': math.sqrt(.75)},
     }).encode()
     scene = SimpleNamespace(
         state='idle', queue_lock=threading.Lock(), queue=payload,
@@ -315,15 +324,18 @@ def test_dry_run_uses_body_base_object_targets_without_body_feedback(monkeypatch
     )
     VisionTargets.tick(scene)
     assert scene.state == 'idle' and scene.targets == [] and scene.queue is None
+    assert reports.pop(0)[0] == 'a2_push_planned'
     assert [state for state, _ in reports] == [
-        'previewed', 'previewed', 'body_shift_previewed', 'body_lower_previewed']
+        *(['previewed'] * 8), 'a2_previewed', 'body_shift_previewed', 'body_lower_previewed']
     assert reports[-2][1]['shift_x_m'] == -.20
     assert reports[-1][1]['shift_z_m'] == -.10
-    assert set(reports[0][1]) == {'flange_position', 'flange_orientation'}
-    assert reports[0][1]['flange_position'] == pytest.approx((-.1, .2, .3))
-    assert reports[0][1]['flange_orientation'] == pytest.approx((0., math.sqrt(.5), 0., math.sqrt(.5)))
-    assert set(reports[1][1]) == {'flange_position', 'flange_orientation'}
-    assert reports[1][1]['flange_position'] == pytest.approx((0., .3, .4))
+    assert set(reports[0][1]) == {'flange_position', 'flange_orientation', 'flow', 'tilt_deg'}
+    assert reports[0][1]['flow'] == 'A2'
+    assert reports[0][1]['tilt_deg'] == pytest.approx(60.)
+    assert reports[0][1]['flange_position'] == pytest.approx((.1495, .3, .72 + .081*math.sin(math.radians(60.)) - .035))
+    assert reports[0][1]['flange_orientation'] == pytest.approx((1., 0., 0., 0.))
+    assert set(reports[1][1]) == {'flange_position', 'flange_orientation', 'flow', 'tilt_deg'}
+    assert reports[1][1]['flange_position'] == pytest.approx((.1495, .3, .62 + .081*math.sin(math.radians(60.)) - .035))
     assert logs == []
 
 
@@ -527,7 +539,7 @@ def test_mid_x_forward_shift_for_all_y(monkeypatch, x, y, shift):
     ('left', .05, 'right'), ('left', .20, 'right'),
     ('right', -.050001, 'left'), ('right', -.20, 'left'),
 ])
-def test_second_target_outside_allowed_side_skips_without_motion(monkeypatch, first_arm, y, expected_arm):
+def test_second_target_outside_allowed_side_sends_no_without_motion(monkeypatch, first_arm, y, expected_arm):
     VisionTargets = import_scene_node(monkeypatch)
     reports, sent = [], []
     payload = json.dumps({
@@ -543,12 +555,18 @@ def test_second_target_outside_allowed_side_skips_without_motion(monkeypatch, fi
         report=lambda event, **details: reports.append((event, details)),
         send_next=lambda: sent.append('arm'), send_body_shift=lambda: sent.append('body'),
     )
+    scene.mqtt = Mock()
+    scene.mqtt.publish.return_value.rc = 0
+    scene.place_photo_request_topic = 'waitingforphoto'
+    scene.grasp_photo_ready = True
     VisionTargets.tick(scene)
-    assert scene.state == 'next' and scene.queue is None
-    assert scene.front_grasp_arms == [first_arm] and scene.targets == [] and not sent and scene.second_grasp_skipped
-    assert reports[-1][0] == 'second_target_skipped'
+    assert scene.state == 'awaiting_second_target' and scene.queue is None
+    assert scene.front_grasp_arms == [first_arm] and scene.targets == [] and not sent and scene.grasp_photo_ready
+    assert reports[-1][0] == 'second_target_out_of_range_ignored'
     assert reports[-1][1]['arm'] == expected_arm
 
+
+    scene.mqtt.publish.assert_called_once_with('waitingforphoto', 'no', qos=0, retain=False)
 
 def test_second_right_outside_center_shifts_x_without_turning_j6(monkeypatch):
     VisionTargets = import_scene_node(monkeypatch)
@@ -730,7 +748,7 @@ def test_back_right_queues_reverse_handover_after_attach(monkeypatch):
         joint_publishers={side: SimpleNamespace(get_subscription_count=lambda: 1)
                           for side in ('left', 'right')},
         body_joint_publisher=SimpleNamespace(get_subscription_count=lambda: 1),
-        current_arm_pose=lambda side: SimpleNamespace(),
+        current_arm_pose=lambda side: attachment_feedback_pose(),
         publish_workpiece_pose=lambda pose: None,
         arm_positions={('pre', 'right'): (1.,) * 7,
                        ('body_photo', 'body_pose_ptp'): ((-.05, 0., .6), (0., 0., 0., 1.))},
@@ -739,6 +757,8 @@ def test_back_right_queues_reverse_handover_after_attach(monkeypatch):
         report=lambda state, **details: reports.append((state, details)),
     )
     response = SimpleNamespace(success=None, message='')
+    scene.grasp_workpiece_pose = ((0.,0.,.2),(0.,0.,0.,1.))
+    scene.tool_tip_offset_z_m = .2
     VisionTargets.attach_workpiece(scene, None, response)
     assert response.success
     assert [step[0] for step in scene.post_grasp_targets] == [
@@ -801,6 +821,8 @@ def test_workpiece_pose_tracks_flange_only_while_attached(monkeypatch):
     flange.pose.orientation.w = math.sqrt(.5)
     scene.arm_poses['left'] = flange
     response = SimpleNamespace(success=None, message='')
+    scene.grasp_workpiece_pose = ((0.,0.,.2),(0.,0.,0.,1.))
+    scene.tool_tip_offset_z_m = .2
     VisionTargets.attach_workpiece(scene, None, response)
     assert response.success and scene.attached_workpiece == ('left', 90.)
     assert len(cartesian) == 1 and not joints
@@ -970,7 +992,7 @@ def test_start_topic_runs_pre_then_body_photo_and_keeps_individual_presets(monke
         mqtt=photo_requests, place_photo_request_topic='waitingforphoto',
     )
     scene.grasp_entry_arrived = True
-    VisionTargets.on_start(scene, SimpleNamespace(data='grasp'))
+    VisionTargets.handle_start(scene, SimpleNamespace(data='grasp'), station_verified=True)
     assert gripper_sent == [('left', 0, 0.), ('right', 0, 0.)] and not sent
     feedback = SimpleNamespace(valid=True, error_code=0, enabled=True, at_target=True,
                                position_m=0., target_position_m=0.)
@@ -1016,7 +1038,7 @@ def test_start_topic_stops_after_pre_rejection(monkeypatch):
         last_task_id=None, waiting_task_id=None,
     )
     scene.grasp_entry_arrived = True
-    VisionTargets.on_start(scene, SimpleNamespace(data='grasp'))
+    VisionTargets.handle_start(scene, SimpleNamespace(data='grasp'), station_verified=True)
     feedback = SimpleNamespace(valid=True, error_code=0, enabled=True, at_target=True,
                                position_m=0., target_position_m=0.)
     scene.parallel_gripper_pending = {'left': -100., 'right': -100.}
@@ -1740,7 +1762,8 @@ def test_handover_uses_right_feedback(monkeypatch):
     assert reports[-1][0] == 'workpiece_transferred'
 
 
-def test_handover_gap_does_not_raise_receiving_place_height(monkeypatch):
+@pytest.mark.parametrize('receiving', ['left', 'right'])
+def test_handover_gap_does_not_raise_receiving_place_height(monkeypatch, receiving):
     VisionTargets = import_scene_node(monkeypatch)
     from scene.place import flange_place_target
     reports = []
@@ -1749,12 +1772,12 @@ def test_handover_gap_does_not_raise_receiving_place_height(monkeypatch):
             position=SimpleNamespace(x=0., y=0., z=z),
             orientation=SimpleNamespace(x=0., y=1., z=0., w=0.)))
     scene = SimpleNamespace(
-        attached_workpiece=('left', 0.), tool_tip_offset_z_m=.2,
-        workpiece_faces={'left': 'back', 'right': None},
-        current_arm_pose=lambda side: pose(-.05 if side == 'left' else 0.),
+        attached_workpiece=('right' if receiving == 'left' else 'left', 0.), tool_tip_offset_z_m=.2,
+        workpiece_faces={'right' if receiving == 'left' else 'left': 'back', receiving: None},
+        current_arm_pose=lambda side: pose(0. if side == receiving else -.05),
         report=lambda state, **details: reports.append((state, details)),
         publish_workpiece_pose=lambda pose: None)
-    VisionTargets.capture_attachment(scene, 'right')
+    VisionTargets.capture_attachment(scene, receiving)
     geometry = next(details for event, details in reports
                     if event == 'workpiece_transfer_geometry')
     assert geometry['measured_receiving_local_offset'][2] == pytest.approx(.25)
@@ -1916,7 +1939,7 @@ def test_front_right_grasp_returns_both_arms_pre_then_body_and_home(monkeypatch,
     scene.joint_publishers = {side: SimpleNamespace(get_subscription_count=lambda: 1)
                               for side in ('left', 'right')}
     scene.body_joint_publisher = SimpleNamespace(get_subscription_count=lambda: 1)
-    scene.current_arm_pose = lambda side: SimpleNamespace()
+    scene.current_arm_pose = lambda side: attachment_feedback_pose()
     scene.publish_workpiece_pose = lambda pose: None
     scene.arm_positions = {('pre', 'right'): (1.,) * 7, ('pre', 'left'): (2.,) * 7,
                            ('home', 'left'): (3.,) * 7, ('home', 'right'): (4.,) * 7,
@@ -1946,7 +1969,7 @@ def test_front_right_grasp_returns_both_arms_pre_then_body_and_home(monkeypatch,
         scene.gripper_publishers = {side: SimpleNamespace(get_subscription_count=lambda: 1)
                                     for side in ('left', 'right')}
         scene.send_parallel_grippers = Mock()
-        VisionTargets.on_start(scene, SimpleNamespace(data='grasp'))
+        VisionTargets.handle_start(scene, SimpleNamespace(data='grasp'), station_verified=True)
         assert scene.front_grasp_arms == [] and not scene.second_grasp_skipped
         assert scene.back_first_arm is None and scene.back_second_payload is None
         assert not scene.back_second_skip and scene.back_second_y is None
@@ -1954,6 +1977,8 @@ def test_front_right_grasp_returns_both_arms_pre_then_body_and_home(monkeypatch,
         # The test resumes at the first grasp's completed gripper feedback.
         scene.start_sequence_stage = None
         scene.state = 'gripper_waiting'
+    scene.grasp_workpiece_pose = ((.6,-.15,.5),(0.,0.,0.,1.))
+    scene.tool_tip_offset_z_m = .2
     VisionTargets.on_gripper_state(scene, 'right', feedback)
     assert scene.attached_workpiece == ('right', 30.)
     assert any(state == 'workpiece_attached' for state, _ in reports)
@@ -1986,7 +2011,7 @@ def test_second_front_grasp_queues_body_home_and_both_gripper_closes(monkeypatch
         joint_publishers={side: SimpleNamespace(get_subscription_count=lambda: 1)
                           for side in ('left', 'right')},
         body_joint_publisher=SimpleNamespace(get_subscription_count=lambda: 1),
-        current_arm_pose=lambda side: SimpleNamespace(),
+        current_arm_pose=lambda side: attachment_feedback_pose(),
         publish_workpiece_pose=lambda pose: None,
         arm_positions={('pre', 'left'): (1.,) * 7, ('pre', 'right'): (2.,) * 7,
                        ('home', 'left'): (3.,) * 7, ('home', 'right'): (4.,) * 7},
@@ -1994,6 +2019,8 @@ def test_second_front_grasp_queues_body_home_and_both_gripper_closes(monkeypatch
         report=lambda state, **details: reports.append((state, details)),
     )
     response = SimpleNamespace(success=None, message='')
+    scene.grasp_workpiece_pose = ((0.,0.,.2),(0.,0.,0.,1.))
+    scene.tool_tip_offset_z_m = .2
     VisionTargets.attach_workpiece(scene, None, response)
     assert response.success and scene.front_grasp_arms == ['right', 'left']
     assert [step[0] for step in scene.post_grasp_targets] == [
@@ -2019,7 +2046,7 @@ def test_body_photo_restores_after_turn_or_x_shift(monkeypatch, used_turn, used_
         joint_publishers={side: publisher for side in ('left', 'right')},
         body_joint_publisher=publisher, body_pose_publisher=publisher,
         body_pose_ptp_publisher=ptp_publisher,
-        current_arm_pose=lambda side: SimpleNamespace(),
+        current_arm_pose=lambda side: attachment_feedback_pose(),
         publish_workpiece_pose=lambda pose: None,
         arm_positions={('pre', 'left'): (1.,) * 7, ('pre', 'right'): (2.,) * 7,
                        ('body_photo', 'body_pose_ptp'): (xyz, xyzw)},
@@ -2028,6 +2055,8 @@ def test_body_photo_restores_after_turn_or_x_shift(monkeypatch, used_turn, used_
         report=lambda state, **details: reports.append((state, details)),
     )
     response = SimpleNamespace(success=None, message='')
+    scene.grasp_workpiece_pose = ((0.,0.,.2),(0.,0.,0.,1.))
+    scene.tool_tip_offset_z_m = .2
     VisionTargets.attach_workpiece(scene, None, response)
     assert response.success
     assert [step[0] for step in scene.post_grasp_targets] == [
@@ -2056,7 +2085,7 @@ def test_second_grasp_restores_body_photo_after_z_lower(monkeypatch):
         control_state='completed', target_publishers={'left': publisher},
         joint_publishers={side: publisher for side in ('left', 'right')},
         body_joint_publisher=publisher,
-        current_arm_pose=lambda side: SimpleNamespace(),
+        current_arm_pose=lambda side: attachment_feedback_pose(),
         publish_workpiece_pose=lambda pose: None,
         arm_positions={('pre', 'left'): (1.,) * 7, ('pre', 'right'): (2.,) * 7,
                        ('home', 'left'): (3.,) * 7, ('home', 'right'): (4.,) * 7,
@@ -2065,6 +2094,8 @@ def test_second_grasp_restores_body_photo_after_z_lower(monkeypatch):
         report=lambda state, **details: None,
     )
     response = SimpleNamespace(success=None, message='')
+    scene.grasp_workpiece_pose = ((0.,0.,.2),(0.,0.,0.,1.))
+    scene.tool_tip_offset_z_m = .2
     VisionTargets.attach_workpiece(scene, None, response)
     assert response.success
     assert 'body_photo_restore' in [step[0] for step in scene.post_grasp_targets]
@@ -2126,13 +2157,15 @@ def test_back_grasp_restores_body_photo_before_body_zero(monkeypatch):
         control_state='completed', target_publishers={'left': publisher},
         joint_publishers={side: publisher for side in ('left', 'right')},
         body_joint_publisher=publisher,
-        current_arm_pose=lambda side: SimpleNamespace(), publish_workpiece_pose=lambda pose: None,
+        current_arm_pose=lambda side: attachment_feedback_pose(), publish_workpiece_pose=lambda pose: None,
         arm_positions={('pre', 'left'): (1.,) * 7,
                        ('body_photo', 'body_pose_ptp'): ((-.05, 0., .6), (0., 0., 0., 1.))},
         left_post_grasp_joints=(2.,) * 7,
         send_post_grasp_next=lambda: True, report=lambda state, **details: None,
     )
     response = SimpleNamespace(success=None, message='')
+    scene.grasp_workpiece_pose = ((0.,0.,.2),(0.,0.,0.,1.))
+    scene.tool_tip_offset_z_m = .2
     VisionTargets.attach_workpiece(scene, None, response)
     assert response.success
     assert [step[0] for step in scene.post_grasp_targets] == [
@@ -2181,7 +2214,7 @@ def test_back_second_target_always_handover_before_grasp(monkeypatch, first_arm)
 
 
 @pytest.mark.parametrize('first_arm,y', [('left', -.050001), ('right', .05)])
-def test_back_second_target_out_of_range_handover_then_cleanup(monkeypatch, first_arm, y):
+def test_back_second_target_out_of_range_waits_before_handover(monkeypatch, first_arm, y):
     VisionTargets = import_scene_node(monkeypatch)
     reports = []
     payload = json.dumps({
@@ -2200,12 +2233,16 @@ def test_back_second_target_out_of_range_handover_then_cleanup(monkeypatch, firs
                        ('home', 'left'): (0.,) * 7, ('home', 'right'): (0.,) * 7},
         report=lambda event, **details: reports.append((event, details)),
     )
+    scene.mqtt = Mock()
+    scene.mqtt.publish.return_value.rc = 0
+    scene.place_photo_request_topic = 'waitingforphoto'
+    scene.grasp_photo_ready = True
     VisionTargets.tick(scene)
-    assert scene.state == 'next' and scene.back_second_payload == payload
-    assert scene.back_second_skip and scene.back_second_y == pytest.approx(y)
-    assert [step[0] for step in scene.post_grasp_targets] == [
-        'body_zero', 'transfer' if first_arm == 'left' else 'right_transfer']
-    assert reports[-1][0] == 'back_handover_queued'
+    assert scene.state == 'awaiting_second_target' and scene.back_second_payload is None
+    assert not scene.post_grasp_targets and scene.grasp_photo_ready
+    assert scene.attached_workpiece == (first_arm, 0.)
+    scene.mqtt.publish.assert_called_once_with('waitingforphoto', 'no', qos=0, retain=False)
+    assert reports[-1][0] == 'second_target_out_of_range_ignored'
 
 
 @pytest.mark.parametrize('first_arm,receiver,y', [
@@ -2283,8 +2320,12 @@ def test_second_front_target_uses_opposite_arm_even_when_y_selects_first(monkeyp
                            'position1': {'x': .6, 'y': y, 'z': .6},
                            'orientation': {'x': 0, 'y': 0, 'z': 0, 'w': 1}}).encode()
     scene.queue = payload(-.11, '无遮挡背面')
+    scene.mqtt = Mock()
+    scene.mqtt.publish.return_value.rc = 0
+    scene.place_photo_request_topic = 'waitingforphoto'
+    scene.grasp_photo_ready = True
     VisionTargets.tick(scene)
-    assert sent == [] and scene.state == 'next' and scene.targets == [] and scene.second_grasp_skipped
+    assert sent == [] and scene.state == 'awaiting_second_target' and scene.targets == [] and scene.grasp_photo_ready
     scene.state = 'awaiting_second_target'
     scene.second_grasp_skipped = False
     scene.post_grasp_targets = []
@@ -2332,9 +2373,13 @@ def test_second_target_follows_first_arm_and_y_only_selects_extra_turn(
         send_body_pre_grasp=lambda side: (_ for _ in ()).throw(
             AssertionError('Second grasp must preserve the other five body joints')),
     )
+    scene.mqtt = Mock()
+    scene.mqtt.publish.return_value.rc = 0
+    scene.place_photo_request_topic = 'waitingforphoto'
+    scene.grasp_photo_ready = True
     VisionTargets.tick(scene)
     if action == 'skip':
-        assert scene.state == 'next' and scene.targets == [] and not sent and scene.second_grasp_skipped
+        assert scene.state == 'awaiting_second_target' and scene.targets == [] and not sent and scene.grasp_photo_ready
         return
     assert [side for side, *_ in scene.targets] == [expected_arm, expected_arm]
     expected = (('small', expected_arm, -.5 if expected_arm == 'left' else .5)
@@ -2374,9 +2419,13 @@ def test_after_back_handover_original_arm_grasps_with_boundary_turn(
         send_body_pre_grasp=lambda side: (_ for _ in ()).throw(
             AssertionError('Second grasp must not use the small-angle J6 preset')),
     )
+    scene.mqtt = Mock()
+    scene.mqtt.publish.return_value.rc = 0
+    scene.place_photo_request_topic = 'waitingforphoto'
+    scene.grasp_photo_ready = True
     VisionTargets.tick(scene)
     if action == 'skip':
-        assert scene.state == 'next' and scene.targets == [] and not sent and scene.second_grasp_skipped
+        assert scene.state == 'awaiting_second_target' and scene.targets == [] and not sent and scene.grasp_photo_ready
         return
     assert [side for side, *_ in scene.targets] == [first_arm, first_arm]
     expected = (('small', first_arm, -.5 if first_arm == 'left' else .5)
@@ -2478,7 +2527,7 @@ def test_status_keeps_workpiece_faces_after_auto_finish_and_later_arm_feedback(m
         workflow_state='running',
         status_pub=SimpleNamespace(publish=lambda msg: published.append(json.loads(msg.data))),
         get_logger=lambda: SimpleNamespace(info=lambda *_: None, warning=lambda *_: None),
-        arm_poses={}, current_arm_pose=lambda side: SimpleNamespace(),
+        arm_poses={}, current_arm_pose=lambda side: attachment_feedback_pose(),
         publish_workpiece_pose=lambda pose: None,
     )
     scene.report = lambda event, **details: VisionTargets.report(scene, event, **details)
@@ -3125,16 +3174,15 @@ def test_http_navigation_failure_retains_placement_actions_and_never_advances(mo
     assert scene.report.call_args.args[0] == 'rejected'
 
 
-def test_start_only_navigates_to_s6_and_requires_manual_grasp_after_arrival(monkeypatch):
+def test_start_navigates_to_s6_and_automatically_grasps_after_arrival(monkeypatch):
     VisionTargets = import_scene_node(monkeypatch)
     scene = SimpleNamespace(state='idle', preset_name=None, start_sequence_stage=None,
         dry_run=False, queue=None, restore_mode=False, control_state='completed',
+        grasp_require_s6_ready=False,
         attached_workpiece=None, workpiece_faces={'left': None, 'right': None},
         car_navigation=FakeCarNavigation(), send_parallel_grippers=Mock(), report=Mock(),
         gripper_publishers={side: SimpleNamespace(get_subscription_count=lambda: 1)
                             for side in ('left', 'right')})
-    VisionTargets.on_start(scene, SimpleNamespace(data='grasp'))
-    scene.send_parallel_grippers.assert_not_called()
     VisionTargets.on_start(scene, SimpleNamespace(data='start'))
     assert scene.car_navigation.station == 'S6' and scene.state == 'car_wait'
     assert scene.car_grasp_entry_pending and not scene.grasp_entry_arrived
@@ -3146,10 +3194,7 @@ def test_start_only_navigates_to_s6_and_requires_manual_grasp_after_arrival(monk
     assert scene.state == 'car_wait'
     scene.car_navigation.allow_arrival = True
     VisionTargets.poll_car_navigation(scene)
-    assert scene.state == 'idle' and scene.grasp_entry_arrived
-    scene.send_parallel_grippers.assert_not_called()
-    assert scene.report.call_args.args[0] == 'waiting_for_grasp_command'
-    VisionTargets.on_start(scene, SimpleNamespace(data='grasp'))
+    assert scene.state == 'idle' and scene.auto_cycle_active
     scene.send_parallel_grippers.assert_called_once_with('start')
     assert not scene.grasp_entry_arrived
     assert scene.start_sequence_stage == 'start_grippers'
@@ -3164,3 +3209,146 @@ def test_failed_s6_trip_does_not_authorize_grasp(monkeypatch):
     VisionTargets.poll_car_navigation(scene)
     assert scene.state == 'car_failed' and not scene.grasp_entry_arrived
     assert scene.car_grasp_entry_pending
+
+
+@pytest.mark.parametrize('value,allowed', [
+    ({'ready': True, 'currentStation': 'S6'}, True),
+    ({'ready': True, 'currentStation': 's6'}, True),
+    ({'ready': True, 'currentStation': 'S5'}, False),
+    ({'ready': False, 'currentStation': 'S6', 'reason': 'manual'}, False),
+    ({'ready': True}, False),
+    ({'ready': 'true', 'currentStation': 'S6'}, False),
+    (None, False),
+    (TimeoutError('network timeout'), False),
+])
+def test_grasp_checks_current_station_without_start(monkeypatch, value, allowed):
+    from concurrent.futures import Future
+    VisionTargets = import_scene_node(monkeypatch)
+    calls = []
+    def call(path, body):
+        calls.append((path, body))
+        if isinstance(value, Exception):
+            raise value
+        return value
+    def submit(fn, *args):
+        future = Future()
+        try:
+            future.set_result(fn(*args))
+        except Exception as exc:
+            future.set_exception(exc)
+        return future
+    nav = SimpleNamespace(client=SimpleNamespace(call=call),
+                          executor=SimpleNamespace(submit=submit), start=Mock())
+    scene = SimpleNamespace(state='idle', preset_name=None, start_sequence_stage=None,
+        dry_run=False, queue=None, restore_mode=False, control_state='completed',
+        attached_workpiece=None, workpiece_faces={'left': None, 'right': None},
+        car_navigation=nav, send_parallel_grippers=Mock(), report=Mock(),
+        gripper_publishers={side: SimpleNamespace(get_subscription_count=lambda: 1)
+                            for side in ('left', 'right')})
+    # An old arrival flag must not bypass the new live check.
+    scene.grasp_entry_arrived = True
+    VisionTargets.on_start(scene, SimpleNamespace(data='grasp'))
+    assert scene.state == 'grasp_station_check'
+    assert calls == [('/ready', None)]
+    scene.send_parallel_grippers.assert_not_called()
+    VisionTargets.on_start(scene, SimpleNamespace(data='grasp'))
+    assert calls == [('/ready', None)]
+    VisionTargets.tick(scene)
+    nav.start.assert_not_called()
+    if allowed:
+        scene.send_parallel_grippers.assert_called_once_with('start')
+        assert scene.start_sequence_stage == 'start_grippers'
+    else:
+        scene.send_parallel_grippers.assert_not_called()
+        assert scene.state == 'idle' and not scene.grasp_photo_ready
+        assert scene.report.call_args.args[0] == 'rejected'
+
+
+def test_grasp_station_query_waits_and_rechecks_control(monkeypatch):
+    from concurrent.futures import Future
+    VisionTargets = import_scene_node(monkeypatch)
+    future = Future()
+    scene = SimpleNamespace(state='idle', preset_name=None, start_sequence_stage=None,
+        dry_run=False, queue=None, restore_mode=False, control_state='completed',
+        attached_workpiece=None, workpiece_faces={'left': None, 'right': None},
+        car_navigation=SimpleNamespace(executor=SimpleNamespace(submit=lambda *args: future),
+                                       client=SimpleNamespace(call=Mock())),
+        send_parallel_grippers=Mock(), report=Mock(),
+        gripper_publishers={side: SimpleNamespace(get_subscription_count=lambda: 1)
+                            for side in ('left', 'right')})
+    VisionTargets.on_start(scene, SimpleNamespace(data='grasp'))
+    VisionTargets.tick(scene)
+    assert scene.state == 'grasp_station_check'
+    scene.send_parallel_grippers.assert_not_called()
+    scene.control_state = 'running'
+    future.set_result({'ready': True, 'currentStation': 'S6'})
+    VisionTargets.tick(scene)
+    scene.send_parallel_grippers.assert_not_called()
+    assert scene.report.call_args.args[0] == 'rejected'
+
+
+@pytest.mark.parametrize('busy', [False, True])
+def test_grasp_test_mode_bypasses_station_but_preserves_busy_guard(monkeypatch, busy):
+    VisionTargets = import_scene_node(monkeypatch)
+    scene = SimpleNamespace(state='waiting' if busy else 'idle', preset_name=None,
+        start_sequence_stage=None, grasp_require_s6_ready=False,
+        car_navigation=SimpleNamespace(executor=SimpleNamespace(submit=Mock())),
+        gripper_publishers={side: SimpleNamespace(get_subscription_count=lambda: 1)
+                            for side in ('left', 'right')},
+        report=Mock(), send_parallel_grippers=Mock())
+    VisionTargets.on_start(scene, SimpleNamespace(data='grasp'))
+    scene.car_navigation.executor.submit.assert_not_called()
+    if busy:
+        scene.send_parallel_grippers.assert_not_called()
+    else:
+        scene.send_parallel_grippers.assert_called_once_with('start')
+        assert scene.start_sequence_stage == 'start_grippers'
+
+
+@pytest.mark.parametrize('held', [False, True])
+@pytest.mark.parametrize('waiting', ['idle', 'awaiting_second_target'])
+def test_all_no_photo_result_dispatches_end_or_place(monkeypatch, held, waiting):
+    VisionTargets = import_scene_node(monkeypatch)
+    end, place = Mock(), Mock()
+    monkeypatch.setattr(VisionTargets, 'handle_start', end)
+    monkeypatch.setattr(VisionTargets, 'start_place', place)
+    payload = json.dumps(dict.fromkeys(('label','position1','position2','orientation'), 'no')).encode()
+    scene = SimpleNamespace(state=waiting, queue_lock=threading.Lock(), queue=None,
+        grasp_photo_ready=True, restore_mode=False, dry_run=False, control_state='completed',
+        attached_workpiece=('left', 0.) if held else None,
+        workpiece_faces={'left': 'front' if held else None, 'right': None},
+        report=Mock(), get_logger=lambda: SimpleNamespace(warning=Mock()),
+        arm_positions={('body_home','body_joints'): [0.]*6,
+                       ('home','left'): [1.]*7, ('home','right'): [-1.]*7})
+    VisionTargets.on_message(scene, None, None, SimpleNamespace(retain=False, payload=payload))
+    assert scene.queue == payload
+    VisionTargets.tick(scene)
+    assert not scene.grasp_photo_ready
+    if held:
+        assert scene.state == 'next'
+        assert [s[0] for s in scene.post_grasp_targets] == ['empty_body_home','left_empty_home','right_empty_home']
+        place.assert_not_called()
+        end.assert_not_called()
+    else:
+        assert end.call_args.args[1].data == 'end'
+        place.assert_not_called()
+    assert scene.attached_workpiece == (('left', 0.) if held else None)
+
+
+@pytest.mark.parametrize('retained,ready,state', [(True,True,'idle'),(False,False,'idle'),(False,True,'waiting')])
+def test_all_no_ignored_outside_photo_wait(monkeypatch, retained, ready, state):
+    VisionTargets = import_scene_node(monkeypatch)
+    payload = json.dumps(dict.fromkeys(('label','position1','position2','orientation'), 'no')).encode()
+    scene = SimpleNamespace(state=state, queue_lock=threading.Lock(), queue=None,
+        grasp_photo_ready=ready, restore_mode=False, attached_workpiece=None,
+        get_logger=lambda: SimpleNamespace(warning=Mock()))
+    VisionTargets.on_message(scene,None,None,SimpleNamespace(retain=retained,payload=payload))
+    assert scene.queue is None
+
+
+def test_partial_no_does_not_complete_grasp(monkeypatch):
+    VisionTargets = import_scene_node(monkeypatch)
+    payload = json.dumps({'label':'no','position1':'no','position2':{'x':1},'orientation':'no'}).encode()
+    scene = SimpleNamespace()
+    VisionTargets.on_message(scene,None,None,SimpleNamespace(retain=False,payload=payload))
+    assert not hasattr(scene,'queue')
