@@ -50,8 +50,8 @@ runtime_dir="${XDG_RUNTIME_DIR:-/tmp}"
 exec 9>"$runtime_dir/marvin-mesh-sim-${UID}-${workspace_id}-${ROS_DOMAIN_ID:-0}.lock"
 if ! flock -n 9; then
   echo "复用已运行的仿真后台，重新打开界面。"
-  want_rviz=true
-  want_panel=true
+  want_rviz=false
+  want_panel=false
   for argument in "$@"; do
     case "$argument" in
       rviz:=*) want_rviz="${argument#rviz:=}" ;;

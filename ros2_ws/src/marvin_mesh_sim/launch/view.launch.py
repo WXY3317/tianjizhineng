@@ -32,5 +32,5 @@ def generate_launch_description():
         DeclareLaunchArgument('sg100_sdk_root',default_value=''),
         DeclareLaunchArgument('publish_model',default_value='false'),
         DeclareLaunchArgument('bridge',default_value='true'),
-        DeclareLaunchArgument('rviz',default_value='true'),DeclareLaunchArgument('panel',default_value='true'),
+        DeclareLaunchArgument('rviz',default_value='false'),DeclareLaunchArgument('panel',default_value='false'),
         OpaqueFunction(function=start)])

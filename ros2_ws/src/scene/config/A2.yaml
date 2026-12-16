@@ -1,0 +1,34 @@
+# 八点：E上悬停→下降到E→向低侧拨动→上升→前进→下降→回拨→上升；结束pre/夹爪/body_photo。
+# 范围内普通A2八点参数；位移均在body_base中，点间PTP/直线模式保持。
+# 修改后重新启动scene生效；预设关节角及pre/body_photo位姿仍在arm_positions.json。
+# 工件矩形范围仍在workpieceRange.yaml；这里不放MQTT/网络/部署设置。
+scene_vision_targets:
+  ros__parameters:
+    # 普通A2大圆直径，独立于A3，m。
+    a2_workpiece_diameter_m: 0.162
+    # 起点E在真实高侧边沿的水平外侧距离，m。
+    a2_push_outside_m: 0.01
+    # 起点E.Z=真实高侧Z−此值，沿body_base Z向下，m。
+    a3_high_side_drop_m: 0.015
+    # 普通A2仅第1段悬停接近选优，后七段保持所选朝向逐段求解。
+    a2_rank_candidates: true
+    # 第3步：从E水平向低侧拨动距离，m。
+    a2_push_distance_m: 0.08
+    # 普通A2动作前夹爪开度，m（0=闭合）。
+    a2_push_opening_m: 0.0
+    # 普通A2小角度转腰绝对幅值，左负/右正，rad；A3在A3.yaml独立配置。
+    a2_body_j6_turn_rad: 0.5
+    # 第1/2步：先到E正上方此高度，再直线下降到E，m。
+    a2_hover_height_m: 0.1
+    # 第4步：拨动后沿body_base Z上升，m。
+    a2_lift_height_m: 0.1
+    # 第5步：沿拨动方向继续前进，m。
+    a2_forward_distance_m: 0.04
+    # 第6步：沿body_base Z下降，m。
+    a2_lower_distance_m: 0.08
+    # 第7步：沿拨动反方向回拨，m。
+    a2_return_distance_m: 0.06
+    # 第8步：保持XY沿body_base Z上升，m。
+    a2_exit_lift_m: 0.1
+    # 普通A2回pre后、body_photo前夹爪开度，m。
+    a2_reset_opening_m: 0.0

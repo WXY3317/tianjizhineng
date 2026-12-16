@@ -1,0 +1,5 @@
+# body_base中原始MQTT position2.x/y的范围，单位m，边界包含。
+x_min: 0.46
+x_max: 0.94
+y_min: -0.25
+y_max: 0.25

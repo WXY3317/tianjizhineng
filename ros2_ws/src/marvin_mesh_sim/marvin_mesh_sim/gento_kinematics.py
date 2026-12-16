@@ -30,6 +30,7 @@ class GentoMeshKinematics(Kinematics):
         lines=[[float(v) for v in row.strip().split(',') if v.strip()]
                for row in (model/'config/mesh_arms.MvKDCfg').read_text().splitlines() if row.strip()]
         self.lower=[];self.upper=[];self.velocity=[];self.acceleration=[]
+        self.wrist_bounds = []
         geometry=yaml.safe_load((model/'config/sdk_geometry.yaml').read_text())
         limits=yaml.safe_load((model/'config/joint_limits.yaml').read_text())
         for arm in range(2):
@@ -37,6 +38,7 @@ class GentoMeshKinematics(Kinematics):
             rows=block[1:9];dh=[r[:4] for r in rows]
             pnva=[[r[5],r[4],r[6],r[7]] for r in rows[:7]]+[[0.]*4]
             bounds=block[9:13]
+            self.wrist_bounds.append(bounds)
             result=self.robot.init_single_arm_manual(arm,int(block[0][0]),dh,pnva,bounds,
                          block[0][1:4],[0.]*7,[[0.]*3 for _ in range(7)],[[0.]*6 for _ in range(7)])
             if result!=0:raise RuntimeError(f'Gento SDK arm {arm} kinematics init failed: {result}')
@@ -50,6 +52,16 @@ class GentoMeshKinematics(Kinematics):
                 self.acceleration.append(np.radians(row[7]))
         self.lower=np.array(self.lower);self.upper=np.array(self.upper)
         self.velocity=np.array(self.velocity);self.acceleration=np.array(self.acceleration)
+
+    def validate_joints(self,arm,joints):
+        q = super().validate_joints(arm,joints)
+        j6, j7 = np.degrees(q[5:])
+        curves = self.wrist_bounds[arm]
+        lower = max(np.degrees(self.lower[7*arm+6]), np.polyval(curves[3 if j6 >= 0 else 2], j6))
+        upper = min(np.degrees(self.upper[7*arm+6]), np.polyval(curves[0 if j6 >= 0 else 1], j6))
+        if not lower-0.00006 <= j7 <= upper+0.00006:
+            raise ValueError(f'SDK 腕部联动限位：J6={j6:.2f}° 时 J7 允许 {lower:.2f}° ~ {upper:.2f}°，目标 {j7:.2f}°')
+        return q
 
     def fk(self,arm,joints):
         q=self.validate_joints(arm,joints)

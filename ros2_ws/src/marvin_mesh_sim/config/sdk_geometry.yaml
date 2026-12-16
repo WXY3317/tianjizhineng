@@ -22,4 +22,4 @@ flange_tool_rotation:
   - 0
   - 1
 arm_rotations: MJCF quarter-turn nominalization, <5e-5 matrix entry error
-wrist_coupling: not calibrated; only rectangular joint limits
+wrist_coupling: ccs_m3_2.0_0510.MvKDCfg

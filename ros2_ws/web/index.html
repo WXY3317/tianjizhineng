@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Marvin · 仿真控制台</title><link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0d1118;color:#edf2fb;font:14px system-ui,"Microsoft Yahei",sans-serif;--line:#2b3444;--blue:#79abff;--mute:#9caac0}
+header,.row,footer{display:flex;align-items:center;gap:12px}header{height:68px;background:#141a24;padding:0 26px;border-bottom:1px solid var(--line)}
+.logo{color:#8bb9ff;font-size:19px;font-weight:750;letter-spacing:2px}header b{border-left:1px solid #39445a;padding-left:16px;font-weight:500}
+.push{margin-left:auto}#online{color:#f4b960}#online.ok{color:#57e0b1}#online:before{content:"●";font-size:11px;margin-right:8px}
+main{display:grid;grid-template-columns:minmax(0,1fr) 425px;min-height:calc(100vh - 68px)}
+#view{position:relative;overflow:hidden;background:radial-gradient(ellipse at 50% 45%,#293445,#131a25 78%);min-height:620px}
+canvas{display:block;position:absolute;inset:0;cursor:grab}canvas:active{cursor:grabbing}
+aside{padding:22px;background:#161d28;border-left:1px solid var(--line)}
+h2,h3{margin:0;font-size:17px;font-weight:600}h3{font-size:14px}small,.muted,footer{color:var(--mute);font-size:12px}
+button,input,select{font:inherit;color:inherit;border:1px solid #374357;border-radius:7px;background:#202a39;padding:9px 13px}
+button,select{cursor:pointer}button:hover{border-color:var(--blue)}button:disabled{opacity:.45;cursor:default}
+button.active{background:#293e5f;color:#a8cbff;border-color:#517fbb}
+.primary{background:#86b5ff;border-color:transparent;color:#0e1c30;font-weight:650;flex:1}
+#groups,#tabs{display:flex;gap:6px;margin:18px 0}#groups button,#tabs button{flex:1}
+#tabs{gap:22px;border-bottom:1px solid var(--line);margin-top:12px}
+#tabs button{flex:none;padding:9px 0;background:none;border:none;border-radius:0;color:var(--mute)}
+#tabs button.active{color:var(--blue);border-bottom:2px solid}
+.joint{display:grid;grid-template-columns:32px 71px 1fr 85px;align-items:center;gap:9px;min-height:49px}
+input[type=number],output,.num{font:13px ui-monospace,Consolas,monospace;font-variant-numeric:tabular-nums}
+input[type=number]{width:100%;padding:8px 5px;text-align:center;background:#101721}
+input[type=range]{min-width:0;width:100%;margin:0;padding:0;accent-color:var(--blue);height:5px}
+output{color:#a6c9ff}.label{min-height:22px;color:var(--mute);font-size:12px}
+#pose{display:grid;grid-template-columns:repeat(3,1fr);gap:14px 10px;margin:18px 0}
+#pose input{margin-top:7px}#pose label{font-size:12px;color:#c2cede}
+section{border-top:1px solid var(--line);padding-top:16px;margin-top:18px}
+#msg{min-height:21px;color:#9bc3ff;font-size:13px;margin:12px 0;overflow-wrap:anywhere}
+#msg.err{color:#ffa381}
+#top,#bottom{position:absolute;left:22px;right:22px;pointer-events:none}
+#top{top:21px}#bottom{bottom:18px}#top button,#bottom button{pointer-events:auto;background:#17202dea}
+#top button{padding:7px 12px;font-size:13px}
+#readouts{display:flex;gap:10px;margin-bottom:14px}
+.card{flex:1;border:1px solid #354154;border-radius:10px;padding:13px 16px;background:#131b27ee}
+.card b{font-size:13px}.card .num{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin-top:10px}
+.card small{margin-right:5px}.dot{display:inline-block;width:8px;height:8px;background:#86b5ff;border-radius:50%;margin-right:8px}
+#loading{position:absolute;top:42%;width:100%;text-align:center;color:#bbc9db;pointer-events:none}
+[hidden]{display:none!important}
+@media(max-width:1080px){main{grid-template-columns:minmax(0,1fr) 370px}aside{padding:16px}.card{padding:9px}.card .num{font-size:11px;gap:5px}.card small{font-size:10px}#bottom{left:10px;right:10px}}
+@media(max-width:860px){main{display:block}#view{min-height:550px}header{padding:0 12px}header small,footer span:last-child{display:none}#top{left:10px;right:10px}.row{gap:6px}.card .num{grid-template-columns:1fr 1fr}.card small{display:inline}#top button{padding:6px}aside{border:0}}
+@media(min-width:861px){#view{position:sticky;top:0;height:calc(100vh - 68px)}}
+#start.stop{color:#ffb3a8;border-color:#97574e;background:#432c30}
+</style>
+<header><span class="logo">MARVIN</span><b>仿真控制台</b><small class="push">ROS 2 · 本机仿真</small><span id="online">连接中</span><button id="start" class="active" disabled>一键启动仿真</button></header>
+<main><div id="view"><div id="loading">加载机器人模型…</div>
+<div id="top" class="row"><h2>实时模型</h2><button class="push" id="front">正视</button><button id="side">侧视</button><button id="reset">复位视角</button></div>
+<div id="bottom"><div id="readouts"></div><footer>body_base · 法兰位姿 · mm / ° <span class="push">拖动旋转　滚轮缩放　右键平移</span></footer></div></div>
+<aside><div class="row"><h2>运动控制</h2><span id="motion" class="push muted"></span></div>
+<div id="groups"><button>左臂</button><button>右臂</button><button>躯干</button><button>头部</button></div>
+<div id="tabs"><button>关节控制</button><button>位姿逆解</button></div>
+<div class="row"><h3 id="title">关节角度</h3><select id="unit" class="push"><option value="1">弧度 rad</option><option value="deg">角度 °</option></select></div>
+<div id="ik" hidden><div id="pose"></div><button id="solve">计算逆解</button></div>
+<div class="joint label"><span>轴</span><span>实时值</span><span id="rangeTitle">调节目标</span><span style="text-align:center">目标值</span></div>
+<div id="joints"></div><div id="wrist" class="muted"></div><div id="msg" role="status"></div>
+<div class="row"><button id="sync">读取当前</button><button class="primary" id="send">发送关节目标</button></div>
+<section id="gripper"><div class="row"><h3>夹爪开度</h3><output class="push" id="gap"></output></div>
+<div class="row" style="margin-top:14px"><input type="range" min="0" max="98" id="width" step=".1"><output id="mm"></output><button style="white-space:nowrap" id="grip">发送开度</button></div></section>
+</aside></main>
+<script type="importmap">{"imports":{"three":"/vendor/build/three.module.min.js"}}</script>
+<script type="module" src="/app.js"></script></html>

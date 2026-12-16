@@ -1,0 +1,29 @@
+# A3独立配置（仅Y越界高倾角正/背面）；专用参数统一使用a3_*。
+# 流程：高倾角预备位（arm_positions.json）→夹爪→T上方→下降到T→仅J7目标→pre/夹爪/body_photo复拍。
+# 仅Y越界高倾角A3；正面大圆内移、背面小圆筒，非普通八段。
+# 修改后重新启动scene生效；预设关节角及pre/body_photo位姿仍在arm_positions.json。
+# 工件矩形范围仍在workpieceRange.yaml；这里不放MQTT/网络/部署设置。
+scene_vision_targets:
+  ros__parameters:
+    # A3正面大圆直径，独立于普通A2，m。
+    a3_front_diameter_m: 0.162
+    # A3小角度转腰幅值，左负/右正，独立于普通A2，rad。
+    a3_body_j6_turn_rad: 0.5
+    # 仅Y越界A1/A3分界，度：α>此值且无遮挡正/背面走越界A3。
+    outside_grasp_tilt_threshold_deg: 40.0
+    # 正面162mm高侧H水平朝圆心内移量，T.Z=H.Z，m；背面不使用。
+    a3_high_side_inset_m: 0.01
+    # 背面小圆筒端面直径，m；原始position2为端面圆心，无轴向补偿。
+    a3_back_diameter_m: 0.08
+    # 仅越界A3：此值≤position2.X≤大前移阈值时中前移，m。
+    a3_body_x_mid_threshold_m: 0.73
+    # 仅越界A3：position2.X严格大于此值才大前移，m。
+    a3_body_x_forward_threshold_m: 0.84
+    # 保持预备位实际姿态先到T上方此高度，再直线下降到T，m。
+    a3_approach_height_m: 0.03
+    # 到T后仅J7绝对目标，其他六轴保持新鲜反馈，rad。
+    a3_j7_target_rad: 0.0
+    # 越界A3预备位到位后、两段直线前夹爪开度，m。
+    a3_opening_m: 0.0
+    # 越界A3回pre后、body_photo前夹爪开度，m。
+    a3_reset_opening_m: 0.0

@@ -243,6 +243,9 @@ def generate(source_root, destination, sdk_root):
     # Generate the calibrated input table directly; no old arm SDK dependency.
     dh_rows=[[0,0,0,0],[90,0,0,0],[-90,0,264,0],[90,18,0,180],
              [90,18,264,180],[90,0,0,90],[90,0,0,90],[90,0,87,90]]
+    # CCS 264/264/87 mm: preserve the mesh shoulder origin, import SDK limits.
+    sdk_config = sdk_root.parent/'tianji_armSDK/CommonConfig/ccs_m3_2.0_0510.MvKDCfg'
+    sdk_rows = [line.split(',') for line in sdk_config.read_text().splitlines() if line.strip()]
     template=[]
     for arm in range(2):
         template.append(f'1017,0.000000,{9.81 if arm==0 else -9.81:.6f},0.000000,')
@@ -250,16 +253,19 @@ def generate(source_root, destination, sdk_root):
             values=[float(v) for v in dh]
             if i<7:
                 limits=joint_limits[f'joint{i+1}']['limit']
-                values += [math.degrees(limits['lower']),math.degrees(limits['upper']),
+                row = sdk_rows[13*arm+i+1]
+                values += [max(float(row[4]), math.degrees(limits['lower'])),
+                           min(float(row[5]), math.degrees(limits['upper'])),
                            180.,450. if i<2 else 900.]+[0]*10
             template.append(','.join(map(str,values))+',')
-        for bound in (90.,90.,-90.,-90.):template.append(f'0,0,{bound},')
+        for row in sdk_rows[13*arm+9:13*arm+13]:
+            template.append(','.join(row[:3])+',')
     (destination/'config/mesh_arms.MvKDCfg').write_text('\n'.join(template)+'\n')
     tool = [[0,0,1,0],[-1,0,0,0],[0,-1,0,0],[0,0,0,1]]
     (destination/'config/sdk_geometry.yaml').write_text(yaml.safe_dump({
         'type':1017,'dimensions_mm':{'shoulder_offset':0,'upper_arm':264,'forearm':264,'flange':87},
         'flange_tool_rotation':tool, 'arm_rotations': 'MJCF quarter-turn nominalization, <5e-5 matrix entry error',
-        'wrist_coupling':'not calibrated; only rectangular joint limits'}, sort_keys=False))
+        'wrist_coupling':'ccs_m3_2.0_0510.MvKDCfg'}, sort_keys=False))
     (destination/'config/joint_limits.yaml').write_text(yaml.safe_dump(joint_limits,sort_keys=False))
     sg100_map=json.loads((sdk_root.parent/'SG100_SDK_Publish/joint_angle_map_v3.0.json').read_text())['joint_angle_map']
     for side,hand in hands.items():

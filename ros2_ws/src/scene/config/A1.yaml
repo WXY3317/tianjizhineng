@@ -1,0 +1,70 @@
+# 流程：准备/position1→position2→夹爪夹取→退回position1→J4抬升→pre/body_photo；遮挡时释放复拍。
+# A1动作及三流程共用准备/交接参数（共用项仅在本文件定义）。
+# 修改后重新启动scene生效；预设关节角及pre/body_photo位姿仍在arm_positions.json。
+# 工件矩形范围仍在workpieceRange.yaml；这里不放MQTT/网络/部署设置。
+scene_vision_targets:
+  ros__parameters:
+    # A1到position1完成后的等待；普通A2各点完成后的等待，秒。
+    interval: 1.0
+    # 范围内A1/A2分界，度：α<此值A1，α≥此值普通A2。
+    grasp_tilt_threshold_deg: 25.0
+    # 首件背面交接准备的左臂七轴角（JSON字符串），rad。
+    left_post_grasp_joints: '[2.845654625621635, 0.4907167724907257, -2.826141844584338, -1.5708835932574963, -2.0122948143793824, 0.49986229777117597, -1.035084966187757]'
+    # 右接收臂交接预设七轴角（JSON字符串），rad。
+    right_handover_joints: '[0.2175552912610932, -0.4690223298884362, -0.19600047499896323, -1.5263951506241609, -1.1898433109620943, -0.5670400206804377, -1.070166084152843]'
+    # 镜像交接准备的右臂七轴角（JSON字符串），rad。
+    right_post_grasp_joints: '[2.84704,0.46903,-2.82737,-1.54347,-1.98059,0.51953,-1.08505]'
+    # 左接收臂交接预设七轴角（JSON字符串），rad。
+    left_handover_joints: '[0.21863,-0.49051,-0.19696,-1.55473,-1.15677,-0.54807,-1.01652]'
+    # 右接收臂交接接近Y偏移绝对值，m。
+    handover_y_offset_m: 0.065
+    # 左接收臂交接接近Y偏移绝对值，m。
+    left_handover_y_offset_m: 0.063
+    # A1/A2/A3共用：大前移距离，m。
+    body_x_forward_m: 0.25
+    # A1/A2/A3共用：中前移距离，m。
+    body_x_mid_forward_m: 0.1
+    # A1/A2/A3共用：后移距离，m。
+    body_x_backward_m: 0.2
+    # 共用：X≤此值后移；A1看position1.X，A2/A3看position2.X，m。
+    body_x_backward_threshold_m: 0.53
+    # A1/普通A2：X≥此值大前移，m。
+    body_x_forward_threshold_m: 0.86
+    # A1/普通A2：此值≤X<大前移阈值时中前移，m。
+    body_x_mid_forward_threshold_m: 0.7
+    # 共用：position2.Z≤0.50m时躯干下降量，0关闭，m。
+    body_z_lower_m: 0.0
+    # A1小角度转腰绝对幅值，左负/右正，rad。
+    body_j6_small_turn_rad: 0.5
+    # 共用转腰Y区间下界，m；第二件跳过阈值仍按现有流程。
+    body_j6_y_min_m: -0.15
+    # 共用转腰Y区间上界，m。
+    body_j6_y_max_m: 0.15
+    # A1/普通A2共用：允许绕工具局部Z搜索候选；false时禁用两者选优。
+    allow_tool_z_rotation: true
+    # A1接近段选优开关（还需allow_tool_z_rotation=true）。
+    a1_rank_candidates: true
+    # A1夹取及交接接收侧夹爪目标开度；遮挡A1同用，m。
+    a1_grasp_opening_m: 0.027
+    # A1回退后躯干J4增加量（相对当前反馈），rad。
+    a1_body_j4_clearance_rad: 0.25
+    # 有遮挡A1抓取后退回position1时额外抬高量，m。
+    a1_occluded_retreat_lift_m: 0.06
+    # A1进给段规划拒绝后的最多追加姿态尝试数，整数。
+    a1_descent_max_retries: 4
+
+    # 受限A1正Y越界侧方位角，单位度，端点包含；负Y侧关于底座X轴镜像。
+    # -2°等价于358°，区间跨0°后延伸至182°。
+    outside_a1_positive_y_heading_min_deg: -2.0
+    outside_a1_positive_y_heading_max_deg: 182.0
+
+    # 中央区域方位过滤（共用A1/A2/A3）：Y严格在上下限之间；角度含端点。
+    # Y沿用选臂来源：A1 position1，A2/A3 position2；第二件按实际抓取臂。
+    # 原始局部+Z投影方位角：+X=0，朝+Y逆时针；360与0等价。
+    # 命中后waitingforphoto发no并等待，不交接/不运动/不计数；投影为零不触发。
+    central_grasp_y_min_m: -0.05
+    central_grasp_y_max_m: 0.05
+    central_grasp_left_heading_min_deg: 20.0
+    central_grasp_left_heading_max_deg: 160.0
+    central_grasp_right_heading_min_deg: 200.0
+    central_grasp_right_heading_max_deg: 340.0
