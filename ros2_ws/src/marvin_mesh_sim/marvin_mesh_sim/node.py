@@ -2,17 +2,21 @@
 import json
 from pathlib import Path
 
+import numpy as np
 import rclpy
+from geometry_msgs.msg import PoseStamped
 from sensor_msgs.msg import JointState
-from std_msgs.msg import String
+from std_msgs.msg import Float64MultiArray,String
 
-from marvin_sim.node import Simulation
+from marvin_sim.kinematics import quaternion_matrix
+from marvin_sim.node import Simulation,make_pose,make_rpy_pose
 from .sg100_hands import SG100Hands
 from .sg100_client import SG100Client
 from .gento_kinematics import GentoMeshKinematics
 from .gento_arms import GentoArms
 from .gento_bridge import GentoBridge,resolve_gento
 from .body import Body
+from .body_kinematics import BODY_FRAME,LunaBodyKinematics
 from .frames import J4Frames,J4_FRAME
 from .gento_protocol import GentoController
 
@@ -30,10 +34,12 @@ class MeshSimulation(Simulation):
         model=Path(self.get_parameter('description_root').value)
         self.hands=SG100Hands(model,self.controller.address,sg100_root(self))
         self.body=Body(model)
+        self.body_kine=LunaBodyKinematics.from_model(model)
         self.frames=J4Frames(model)
         self.gento=GentoController(self.body,self.kine.sdk_root,self.controller.address,arms=self.controller)
         self.create_timer(.005,self.gento.tick)
         self.body_state=self.create_publisher(JointState,'/marvin_mesh_sim/model_body_states',10)
+        self.body_pose=self.create_publisher(PoseStamped,'/marvin_mesh_sim/model_body_pose',10)
         self.create_timer(.01,self.body.tick)
         self.hand_state=self.create_publisher(JointState,'/marvin_mesh_sim/model_hand_states',10)
         self.hand_status=self.create_publisher(String,'/marvin_mesh_sim/hand_status',10)
@@ -64,6 +70,7 @@ class MeshSimulation(Simulation):
         body=JointState();body.header.stamp=stamp
         body.name=self.body.names;body.position=self.body.q.tolist()
         self.body_state.publish(body)
+        self.body_pose.publish(make_pose(self.body_kine.fk_rad(self.body.q[:6]),BODY_FRAME,stamp))
         for arm,pub in enumerate(self.poses):
             pub.publish(make_pose(self.frames.fk(arm,self.kine.fk(arm,self.controller.q[7*arm:7*arm+7]),
                                   self.body.q),J4_FRAME,stamp))
@@ -85,9 +92,16 @@ class WholeBridge(GentoBridge):
     def __init__(self):
         super().__init__()
         self.gento_client=self.client
+        model=Path(self.get_parameter('description_root').value)
+        self.body_kine=LunaBodyKinematics.from_model(model)
         self.body_state=self.create_publisher(JointState,'/marvin_mesh_sim/body_states',10)
+        self.body_pose=self.create_publisher(PoseStamped,'/marvin_mesh_sim/body_pose',10)
         self.body_status=self.create_publisher(String,'/marvin_mesh_sim/body_status',10)
+        self.body_ik_result=self.create_publisher(String,'/marvin_mesh_sim/body_ik_result',10)
         self.create_subscription(JointState,'/marvin_mesh_sim/body_targets',self.body_goal,10)
+        self.create_subscription(PoseStamped,'/marvin_mesh_sim/body_target_pose',self.body_pose_goal,10)
+        self.create_subscription(Float64MultiArray,'/marvin_mesh_sim/body_target_rpy',self.body_rpy_goal,10)
+        self.create_subscription(PoseStamped,'/marvin_mesh_sim/body_preview_pose',self.body_preview_goal,10)
         self.sg100=SG100Client(sg100_root(self),self.get_parameter('description_root').value,
                                self.get_parameter('sim_ip').value)
         self.hand_state=self.create_publisher(JointState,'/marvin_mesh_sim/hand_states',10)
@@ -126,6 +140,18 @@ class WholeBridge(GentoBridge):
             if (self.get_clock().now()-self.hand_started).nanoseconds>1000000000:
                 self.get_logger().error(str(exc),throttle_duration_sec=5.)
 
+    @staticmethod
+    def _body_pose_matrix(msg):
+        if msg.header.frame_id!=BODY_FRAME:
+            raise ValueError(f'Target body pose frame must be {BODY_FRAME}')
+        p,q=msg.pose.position,msg.pose.orientation
+        target=np.eye(4)
+        target[:3,3]=[p.x,p.y,p.z]
+        target[:3,:3]=quaternion_matrix([q.x,q.y,q.z,q.w])
+        if not np.isfinite(target).all():
+            raise ValueError('Target body pose must be finite')
+        return target
+
     def body_goal(self,msg):
         try:
             if msg.velocity or msg.effort:
@@ -136,12 +162,54 @@ class WholeBridge(GentoBridge):
         except (ValueError,TypeError,RuntimeError) as exc:
             self.body_status.publish(String(data=json.dumps({'ok':False,'error':str(exc)})))
 
+    def body_pose_goal(self,msg):
+        try:
+            if self.body_fault:raise RuntimeError('Gento bridge faulted; restart to recover')
+            target=self._body_pose_matrix(msg)
+            current=self.gento_client.body_read()
+            solution,res=self.body_kine.ik_rad(target,current[:6])
+            self.gento_client.move_body(self.gento_client.model.names[:6],solution.tolist())
+            self.body_status.publish(String(data=json.dumps({
+                'ok':True,'backend':'original_gento_sdk','command':'body_ik',
+                'reference_frame':BODY_FRAME,
+                'solution_rad':solution.tolist(),'solution_deg':res.joints_deg,
+                'position_error_mm':res.position_error_mm,
+                'orientation_error_deg':res.orientation_error_deg,
+                'target_matrix_m':target.tolist()})))
+        except (ValueError,TypeError,RuntimeError) as exc:
+            self.body_status.publish(String(data=json.dumps({
+                'ok':False,'backend':'original_gento_sdk','command':'body_ik','error':str(exc)})))
+
+    def body_rpy_goal(self,msg):
+        try:
+            self.body_pose_goal(make_rpy_pose(msg,BODY_FRAME,self.get_clock().now().to_msg()))
+        except ValueError as exc:
+            self.body_status.publish(String(data=json.dumps({
+                'ok':False,'backend':'original_gento_sdk','command':'body_ik_rpy','error':str(exc)})))
+
+    def body_preview_goal(self,msg):
+        try:
+            if self.body_fault:raise RuntimeError('Gento bridge faulted; restart to recover')
+            target=self._body_pose_matrix(msg)
+            current=self.gento_client.body_read()
+            solution,res=self.body_kine.ik_rad(target,current[:6])
+            self.body_ik_result.publish(String(data=json.dumps({
+                'ok':True,'reference_frame':BODY_FRAME,
+                'joints_rad':solution.tolist(),'joints_deg':res.joints_deg,
+                'position_error_mm':res.position_error_mm,
+                'orientation_error_deg':res.orientation_error_deg,
+                'attempts':res.attempts,'message':res.message})))
+        except (ValueError,TypeError,RuntimeError) as exc:
+            self.body_ik_result.publish(String(data=json.dumps({
+                'ok':False,'reference_frame':BODY_FRAME,'error':str(exc)})))
+
     def publish_body(self):
         try:
             q=self.gento_client.body_read()
             msg=JointState();msg.header.stamp=self.get_clock().now().to_msg()
             msg.name=self.gento_client.model.names;msg.position=q.tolist()
             self.body_state.publish(msg)
+            self.body_pose.publish(make_pose(self.body_kine.fk_rad(q[:6]),BODY_FRAME,msg.header.stamp))
         except RuntimeError as exc:
             if not self.body_fault:
                 self.body_fault=True

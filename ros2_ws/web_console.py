@@ -17,6 +17,7 @@ from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from gripper.msg import GripperCommand, GripperState
+from marvin_mesh_sim.body_kinematics import LunaBodyKinematics
 from marvin_mesh_sim.frames import origin
 from marvin_mesh_sim.gento_kinematics import GentoMeshKinematics
 from marvin_mesh_sim.gripper_model import with_grippers
@@ -68,6 +69,7 @@ class Console(Node):
     def __init__(self):
         super().__init__('marvin_web_console')
         self.kine = GentoMeshKinematics(HERE.parent/'tianji-robot-SDK', MODEL)
+        self.body_kine = LunaBodyKinematics.from_model(MODEL)
         for i, name in enumerate(JOINT_NAMES):
             LIMITS[name] = [self.kine.lower[i], self.kine.upper[i]]
         self.lock = threading.Lock()
@@ -125,6 +127,9 @@ class Console(Node):
                 matrix = shoulder(i,q) @ self.kine.fk(i,[q[n] for n in GROUPS[side]])
                 poses[side] = [*(matrix[:3,3]*1000),
                     *Rotation.from_matrix(matrix[:3,:3]).as_euler('xyz',degrees=True)]
+            body_matrix = self.body_kine.fk_rad([q[n] for n in BODY])
+            poses['body'] = [*(body_matrix[:3,3]*1000),
+                *Rotation.from_matrix(body_matrix[:3,:3]).as_euler('xyz',degrees=True)]
         starting = False
         error = ''
         if not online and self.sim is not None:
@@ -140,6 +145,36 @@ class Console(Node):
                     grips={s:fresh.get(s) for s in self.grips})
 
     def command(self,data):
+        action = data.get('action')
+        if action == 'ik' and data.get('group') == 'body':
+            with self.lock:
+                state = self.state()
+            if not state['online']:
+                raise ValueError('仿真反馈已断开')
+            position_only = bool(data.get('position_only', False))
+            values = np.asarray(data['values'], dtype=float)
+            if position_only:
+                if values.shape not in ((3,), (6,)) or not np.isfinite(values[:3]).all():
+                    raise ValueError('请输入有效的 X/Y/Z 数值')
+                target = values[:3] / 1000.0
+            else:
+                if values.shape != (6,) or not np.isfinite(values).all():
+                    raise ValueError('请输入有效数值')
+                target = np.eye(4)
+                target[:3, 3] = values[:3] / 1000.0
+                target[:3, :3] = Rotation.from_euler('xyz', values[3:], degrees=True).as_matrix()
+            ref_body = [state['q'][n] for n in BODY]
+            solution, res = self.body_kine.ik_rad(target, ref_body, position_only=position_only)
+            return dict(
+                values=solution.tolist(),
+                body=None,
+                position_error_mm=res.position_error_mm,
+                orientation_error_deg=res.orientation_error_deg,
+            )
+        with self.lock:
+            return self._command_locked(data)
+
+    def _command_locked(self,data):
         if data.get('action') == 'stop':
             if self.sim is None or self.sim.poll() is not None:
                 raise ValueError('只能关闭此控制台启动的仿真')
@@ -222,7 +257,8 @@ class Handler(SimpleHTTPRequestHandler):
             with node.lock:
                 return self.reply(node.state())
         if self.path == '/model':
-            return self.reply(dict(xml=XML,groups=GROUPS,limits=LIMITS,wrist=node.kine.wrist_bounds))
+            return self.reply(dict(xml=XML,groups=GROUPS,limits=LIMITS,wrist=node.kine.wrist_bounds,
+                                   bodyLimits=node.body_kine.joint_limits_rad))
         if self.path.startswith('/meshes/') and self.path[8:] in MESHES:
             self.directory = str(MODEL)
         super().do_GET()
@@ -238,8 +274,7 @@ class Handler(SimpleHTTPRequestHandler):
             if not 0 < size <= 4096:
                 return self.send_error(400)
             data = json.loads(self.rfile.read(size))
-            with node.lock:
-                self.reply(node.command(data))
+            self.reply(node.command(data))
         except (KeyError,ValueError,RuntimeError,TypeError,OverflowError,OSError) as exc:
             self.reply(dict(error=str(exc)),400)
 

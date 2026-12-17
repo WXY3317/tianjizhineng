@@ -25,7 +25,9 @@ input[type=number]{width:100%;padding:8px 5px;text-align:center;background:#1017
 input[type=range]{min-width:0;width:100%;margin:0;padding:0;accent-color:var(--blue);height:5px}
 output{color:#a6c9ff}.label{min-height:22px;color:var(--mute);font-size:12px}
 #pose{display:grid;grid-template-columns:repeat(3,1fr);gap:14px 10px;margin:18px 0}
-#pose input{margin-top:7px}#pose label{font-size:12px;color:#c2cede}
+#pose input{margin-top:7px}#pose input:disabled{opacity:.4;cursor:default}#pose label{font-size:12px;color:#c2cede}
+.check{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#c2cede;cursor:pointer;user-select:none}
+.check input{width:auto;margin:0;padding:0;accent-color:var(--blue)}
 section{border-top:1px solid var(--line);padding-top:16px;margin-top:18px}
 #msg{min-height:21px;color:#9bc3ff;font-size:13px;margin:12px 0;overflow-wrap:anywhere}
 #msg.err{color:#ffa381}
@@ -33,11 +35,12 @@ section{border-top:1px solid var(--line);padding-top:16px;margin-top:18px}
 #top{top:21px}#bottom{bottom:18px}#top button,#bottom button{pointer-events:auto;background:#17202dea}
 #top button{padding:7px 12px;font-size:13px}
 #readouts{display:flex;gap:10px;margin-bottom:14px}
-.card{flex:1;border:1px solid #354154;border-radius:10px;padding:13px 16px;background:#131b27ee}
-.card b{font-size:13px}.card .num{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin-top:10px}
-.card small{margin-right:5px}.dot{display:inline-block;width:8px;height:8px;background:#86b5ff;border-radius:50%;margin-right:8px}
+.card{flex:1;min-width:0;border:1px solid #354154;border-radius:10px;padding:11px 13px;background:#131b27ee}
+.card b{font-size:13px}.card .num{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:9px}
+.card small{margin-right:4px}.dot{display:inline-block;width:8px;height:8px;background:#86b5ff;border-radius:50%;margin-right:8px}
 #loading{position:absolute;top:42%;width:100%;text-align:center;color:#bbc9db;pointer-events:none}
 [hidden]{display:none!important}
+@media(max-width:1200px){#readouts{flex-wrap:wrap}.card{flex:1 1 220px}}
 @media(max-width:1080px){main{grid-template-columns:minmax(0,1fr) 370px}aside{padding:16px}.card{padding:9px}.card .num{font-size:11px;gap:5px}.card small{font-size:10px}#bottom{left:10px;right:10px}}
 @media(max-width:860px){main{display:block}#view{min-height:550px}header{padding:0 12px}header small,footer span:last-child{display:none}#top{left:10px;right:10px}.row{gap:6px}.card .num{grid-template-columns:1fr 1fr}.card small{display:inline}#top button{padding:6px}aside{border:0}}
 @media(min-width:861px){#view{position:sticky;top:0;height:calc(100vh - 68px)}}
@@ -46,12 +49,12 @@ section{border-top:1px solid var(--line);padding-top:16px;margin-top:18px}
 <header><span class="logo">MARVIN</span><b>仿真控制台</b><small class="push">ROS 2 · 本机仿真</small><span id="online">连接中</span><button id="start" class="active" disabled>一键启动仿真</button></header>
 <main><div id="view"><div id="loading">加载机器人模型…</div>
 <div id="top" class="row"><h2>实时模型</h2><button class="push" id="front">正视</button><button id="side">侧视</button><button id="reset">复位视角</button></div>
-<div id="bottom"><div id="readouts"></div><footer>body_base · 法兰位姿 · mm / ° <span class="push">拖动旋转　滚轮缩放　右键平移</span></footer></div></div>
+<div id="bottom"><div id="readouts"></div><footer>body_base · 法兰 / 躯干 BD_J6 位姿 · mm / ° <span class="push">拖动旋转　滚轮缩放　右键平移</span></footer></div></div>
 <aside><div class="row"><h2>运动控制</h2><span id="motion" class="push muted"></span></div>
 <div id="groups"><button>左臂</button><button>右臂</button><button>躯干</button><button>头部</button></div>
 <div id="tabs"><button>关节控制</button><button>位姿逆解</button></div>
 <div class="row"><h3 id="title">关节角度</h3><select id="unit" class="push"><option value="1">弧度 rad</option><option value="deg">角度 °</option></select></div>
-<div id="ik" hidden><div id="pose"></div><button id="solve">计算逆解</button></div>
+<div id="ik" hidden><div id="pose"></div><div class="row"><button id="solve">计算逆解</button><label id="posOnlyWrap" class="check" hidden><input type="checkbox" id="posOnly">仅位置（姿态自由）</label></div></div>
 <div class="joint label"><span>轴</span><span>实时值</span><span id="rangeTitle">调节目标</span><span style="text-align:center">目标值</span></div>
 <div id="joints"></div><div id="wrist" class="muted"></div><div id="msg" role="status"></div>
 <div class="row"><button id="sync">读取当前</button><button class="primary" id="send">发送关节目标</button></div>

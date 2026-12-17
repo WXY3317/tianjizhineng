@@ -10,6 +10,8 @@ const unit=()=>$('unit').value==='deg'?180/Math.PI:1
 const number=(n,d=4)=>Number(n.toFixed(d))
 const names=()=>model.groups[group]
 const arm=()=>group==='left'||group==='right'
+const hasIk=()=>arm()||group==='body'
+const posOnly=()=>group==='body'&&$('posOnly').checked
 function message(text,error=false){
   $('msg').textContent=text
   $('msg').classList.toggle('err',error)
@@ -17,7 +19,8 @@ function message(text,error=false){
 const labels=['X','Y','Z','Roll','Pitch','Yaw']
 $('pose').innerHTML=labels.map((l,i)=>'<label>'+l+' · '+(i<3?'mm':'°')+'<input type="number" step="any"></label>').join('')
 const poseInputs=[...$('pose').querySelectorAll('input')]
-$('readouts').innerHTML=['左臂','右臂'].map((side,i)=>'<div class="card"><b><i class="dot" style="background:'+(i?'#65d8c0':'#86b5ff')+'"></i>'+side+'法兰</b><div class="num">'+labels.map(l=>'<span><small>'+l+'</small><span>—</span></span>').join('')+'</div></div>').join('')
+const cards=[['left','左臂法兰','#86b5ff'],['right','右臂法兰','#65d8c0'],['body','躯干 BD_J6','#f4b960']]
+$('readouts').innerHTML=cards.map(([,label,color])=>'<div class="card"><b><i class="dot" style="background:'+color+'"></i>'+label+'</b><div class="num">'+labels.map(l=>'<span><small>'+l+'</small><span>—</span></span>').join('')+'</div></div>').join('')
 function buttons(){
   const locked=busy||!state?.online
   let wristError=false
@@ -34,12 +37,18 @@ function buttons(){
     hint.textContent='J7 联动范围  '+number(low*unit(),4)+' ~ '+number(high*unit(),4)+
       (unit()===1?' rad':'°')+(wristError?' · 已超限':'')
     hint.style.color=wristError?'#ff9987':''
+  }else if(group==='body'&&ik&&model.bodyLimits){
+    const [j2Lo,j2Hi]=model.bodyLimits[1]
+    hint.textContent='躯干逆解范围 · BD_J6 · J2 限位 '+number(j2Lo*unit(),2)+' ~ '+number(j2Hi*unit(),2)+(unit()===1?' rad':'°')
+    hint.style.color=''
   }
   $('send').disabled=locked||wristError||target.length!==names().length||target.some((v,i)=>{
     const [lo,hi]=model.limits[names()[i]]
     return !Number.isFinite(v)||v<lo||v>hi
   })
   $('solve').disabled=locked
+  $('posOnly').disabled=locked
+  poseInputs.forEach((el,i)=>el.disabled=posOnly()&&i>=3)
   $('grip').disabled=locked||state?.grips[group]==null
   $('sync').disabled=locked
   for(const b of document.querySelectorAll('#groups button,#tabs button,#unit')) b.disabled=busy
@@ -72,20 +81,21 @@ function rows(){
 function sync(){
   target=state?.online&&!ik?names().map(n=>state.q[n]):[]
   bodySnapshot=null
-  if(ik&&state?.online)poseInputs.forEach((input,i)=>input.value=number(state.poses[group][i],6))
+  if(ik&&state?.online&&state.poses[group])poseInputs.forEach((input,i)=>input.value=number(state.poses[group][i],6))
   $('width').value=(state?.grips[group]??0)*1000
   $('width').oninput()
-  message(ik?'输入第 7 轴法兰目标，计算后确认发送':'')
+  message(ik?(arm()?'输入第 7 轴法兰目标，计算后确认发送':'输入躯干 BD_J6 目标，计算后确认发送'):'')
   rows()
 }
 function select(){
-  if(!arm())ik=false
+  if(!hasIk())ik=false
   Array.from($('groups').children).forEach((el,i)=>el.classList.toggle('active',sides[i]===group))
-  $('tabs').hidden=!arm()
+  $('tabs').hidden=!hasIk()
   Array.from($('tabs').children).forEach((el,i)=>el.classList.toggle('active',i===Number(ik)))
   $('ik').hidden=!ik
+  $('posOnlyWrap').hidden=group!=='body'
   $('gripper').hidden=!arm()
-  $('title').textContent=ik?'法兰目标 · body_base':'关节角度'
+  $('title').textContent=ik?(arm()?'法兰目标 · body_base':'躯干 BD_J6 目标 · body_base'):'关节角度'
   $('send').textContent=ik?'发送逆解结果':'发送关节目标'
   $('rangeTitle').textContent=ik?'逆解预览':'调节目标'
   sync()
@@ -96,19 +106,29 @@ $('width').oninput=()=>{ $('mm').textContent=$('width').value+'mm' }
 $('sync').onclick=sync
 $('unit').onchange=rows
 $('pose').oninput=()=>{target=[];rows();message('目标已变化，请重新计算')}
+$('posOnly').onchange=()=>{target=[];rows();message('求解模式已切换，请重新计算')}
 async function command(action,values){
-  if(!values.every(Number.isFinite))return message('请填写完整的数值',true)
+  const onlyPos=action==='ik'&&posOnly()
+  const payloadValues=onlyPos?values.slice(0,3):values
+  if(!payloadValues.every(Number.isFinite))return message(onlyPos?'请填写完整的 X / Y / Z 数值':'请填写完整的数值',true)
   busy=true;buttons()
   const original=poseInputs.map(el=>el.value)
+  const startedGroup=group
   try{
     const response=await fetch('/command',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({action,group,values,body:bodySnapshot})})
+      body:JSON.stringify({action,group,values:payloadValues,body:bodySnapshot,position_only:onlyPos})})
     const result=await response.json()
     if(!response.ok)throw Error(result.error||'请求失败')
     if(action==='ik'){
-      if(poseInputs.some((el,i)=>el.value!==original[i]))return
+      const checkCount=onlyPos?3:6
+      if(group!==startedGroup||posOnly()!==onlyPos||poseInputs.slice(0,checkCount).some((el,i)=>el.value!==original[i]))return
       target=result.values;bodySnapshot=result.body;rows()
-      message('逆解成功，请核对关节目标')
+      if(result.position_error_mm!=null){
+        const detail=result.orientation_error_deg!=null
+          ?'位置误差 '+result.position_error_mm.toFixed(3)+' mm，姿态误差 '+result.orientation_error_deg.toFixed(3)+'°'
+          :'仅位置求解，位置误差 '+result.position_error_mm.toFixed(3)+' mm'
+        message('逆解成功（'+detail+'），请核对关节目标')
+      }else message('逆解成功，请核对关节目标')
     }else message('已向仿真发送'+(action==='move'?'关节目标':'夹爪开度'))
   }catch(e){message(e.message,true)}
   finally{busy=false;buttons()}
@@ -146,8 +166,8 @@ function feedback(){
   $('motion').textContent=live?(status?.error||({moving:'运动中',completed:'已到位',ready:'就绪',fault:'故障'}[status?.state]||'反馈正常')):'等待仿真'
   document.querySelectorAll('#joints output').forEach((el,i)=>el.textContent=live?(state.q[names()[i]]*unit()).toFixed(4):'—')
   document.querySelectorAll('.card').forEach((el,i)=>{
-    const pose=state?.poses[sides[i]]
-    el.querySelectorAll('.num span span').forEach((v,j)=>v.textContent=live?pose[j].toFixed(1):'—')
+    const pose=state?.poses[cards[i][0]]
+    el.querySelectorAll('.num span span').forEach((v,j)=>v.textContent=live&&pose?pose[j].toFixed(1):'—')
   })
   $('gap').textContent=state?.grips[group]!=null?(state.grips[group]*1000).toFixed(1)+' mm':'—'
   buttons()
